@@ -8,8 +8,6 @@ import yaml
 from accelerate.state import AcceleratorState
 from transformers import HfArgumentParser, TrainerCallback, TrainerState
 
-import wandb
-
 
 logger = logging.getLogger(__name__)
 
@@ -131,44 +129,6 @@ class TRLParser(HfArgumentParser):
                 action.required = False
 
 
-def prepare_deepspeed(model, per_device_train_batch_size, fp16=False, bf16=False):
-    import deepspeed
-
-    deepspeed_plugin = AcceleratorState().deepspeed_plugin
-    config_kwargs = deepspeed_plugin.deepspeed_config
-    if config_kwargs["zero_optimization"]["stage"] != 3:
-        config_kwargs["train_micro_batch_size_per_gpu"] = per_device_train_batch_size
-        config_kwargs = {
-            "train_micro_batch_size_per_gpu": config_kwargs["train_micro_batch_size_per_gpu"],
-            "prescale_gradients": False,
-            "wall_clock_breakdown": False,
-        }
-        if fp16:
-            config_kwargs["fp16"] = {"enabled": True}
-        elif bf16:
-            config_kwargs["bf16"] = {"enabled": True}
-    else:
-        if hasattr(model, "config"):
-            hidden_size = (
-                max(model.config.hidden_sizes)
-                if getattr(model.config, "hidden_sizes", None)
-                else getattr(model.config, "hidden_size", None)
-            )
-            if hidden_size is not None and config_kwargs["zero_optimization"]["stage"] == 3:
-                # Note that `stage3_prefetch_bucket_size` can produce DeepSpeed messages like: `Invalidate trace cache @ step 0: expected module 1, but got module 0`
-                # This is expected and is not an error, see: https://github.com/microsoft/DeepSpeed/discussions/4081
-                config_kwargs.update(
-                    {
-                        "zero_optimization.reduce_bucket_size": hidden_size * hidden_size,
-                        "zero_optimization.stage3_param_persistence_threshold": 10 * hidden_size,
-                        "zero_optimization.stage3_prefetch_bucket_size": 0,
-                    }
-                )
-    model, *_ = deepspeed.initialize(model=model, config=config_kwargs)
-    model.eval()
-    return model
-
-
 def copy_to(source_model, target_model):
     """Copy params from model to target_model"""
     for (src_name, src_param), (tgt_name, tgt_param) in zip(
@@ -176,13 +136,3 @@ def copy_to(source_model, target_model):
     ):
         assert src_name == tgt_name
         tgt_param.data.copy_(src_param.data)
-
-
-class WandbLogModelConfig(TrainerCallback):
-    def __init__(self, model_config):
-        self.model_config = model_config
-
-    def on_train_begin(self, args, state, control, model=None, **kwargs):
-        # TODO this is wrong report_to
-        if args.report_to and state.is_world_process_zero:
-            wandb.config.update(self.model_config.to_dict(), allow_val_change=True)

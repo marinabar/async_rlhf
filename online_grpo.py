@@ -9,16 +9,17 @@ from datasets import load_dataset
 from peft import get_peft_model
 from transformers import (
     AutoModelForCausalLM,
-    AutoModelForSequenceClassification,
     AutoTokenizer,
 )
 from trl import ModelConfig
 from trl.trainer.utils import get_peft_config
 
-from src.online_dpo_single_vllm_trainer import OnlineDPOSingleVLLMTrainer
-from src.online_dpo_trainer import OnlineDPOTrainer
-from src.online_dpo_vllm_trainer import OnlineDPOVLLMConfig, OnlineDPOVLLMTrainer
-from src.utils import TRLParser, WandbLogModelConfig
+from src.grpo_trainer import GRPOVLLMConfig, GRPOVLLMTrainer
+from src.utils import TRLParser
+
+import numpy as np
+
+os.environ["NCCL_CUMEM_ENABLE"] = "0"
 
 
 @dataclass
@@ -31,20 +32,36 @@ class ScriptArguments:
     dataset_test_split: str = field(default="test", metadata={"help": "the name of the training set of the dataset"})
     max_length: int = field(default=512, metadata={"help": "The maximum sequence length for SFT Trainer"})
 
-    wandb_run_id: Optional[str] = field(default=None)
-    """wandb run id or if "slurm" then it saves under global parent dir / slurm job id / config_name"""
+    wandb_run_id: str = None
     single: bool = field(default=False)
 
 
 def prepare_dataset(dataset, tokenizer):
-    """pre-tokenize the dataset before training; only collate during training"""
+    """
+    pre tokenize dataset
+    """
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
 
-    def tokenize(element):
-        input_ids = tokenizer(
-            element["query"],
-            padding=False,
-        )["input_ids"]
-        return {"input_ids": input_ids, "lengths": [len(ids) for ids in input_ids]}
+    def tokenize(batch):
+        queries = batch["query"]
+        # If the tokenizer exposes a chat template, use it
+        if hasattr(tokenizer, "apply_chat_template"):
+            texts = [
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": q}],
+                    add_generation_prompt=True,  # puts the assistant prefix
+                    tokenize=False,
+                )
+                for q in queries
+            ]
+        else:
+            texts = queries
+
+        enc = tokenizer(texts, padding=False)
+        ids = enc["input_ids"]
+        return {"input_ids": ids, "lengths": [len(x) for x in ids]}
 
     return dataset.map(
         tokenize,
@@ -53,53 +70,45 @@ def prepare_dataset(dataset, tokenizer):
         num_proc=multiprocessing.cpu_count(),
     )
 
+def reward_fn(completions, answers = None) -> list[float]:
+    rewards = np.random.randint(0, 10, size=len(completions))
+    return rewards
+
 
 if __name__ == "__main__":
-    parser = TRLParser((ScriptArguments, OnlineDPOVLLMConfig, ModelConfig))
+    parser = TRLParser((ScriptArguments, GRPOVLLMConfig, ModelConfig))
     args, config, model_config = parser.parse_args_and_config()
-
-    if args.wandb_run_id == "slurm":
-        run_id = os.environ["SLURM_JOB_ID"]
-        config_name = os.path.basename(config.output_dir)
-        # save to parent / slurm id / output_dir
-        if args.output_global_parent_dir is not None:
-            config.output_dir = os.path.join(args.output_global_parent_dir, run_id, config.output_dir)
-        os.environ["WANDB_RUN_ID"] = run_id + "_" + config_name
-    elif args.wandb_run_id is not None:
-        os.environ["WANDB_RUN_ID"] = args.wandb_run_id
+    print(f"Starting run with the configuration")
 
     ################
     # Model & Tokenizer
     ################
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_config.model_name_or_path,
-        padding_side="left",
-        trust_remote_code=True,
-    )
+    
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen2-VL-2B-Instruct",
+                                              min_pixels=256 * 28 * 28,
+                                              max_pixels=1280 * 28 * 28,
+                                              padding_side="left",
+                                              )
+    tokenizer = processor.tokenizer
 
     torch_dtype = (
         model_config.torch_dtype
         if model_config.torch_dtype in ["auto", None]
         else getattr(torch, model_config.torch_dtype)
     )
-    reward_model = AutoModelForSequenceClassification.from_pretrained(
-        config.reward_model_path, num_labels=1, torch_dtype=torch_dtype
-    )
     # fp16 is mixed precision and only the inference models (reward and ref) can have fp16 dtype
     policy_dtype = torch_dtype if torch_dtype != torch.float16 else torch.float32
     policy = AutoModelForCausalLM.from_pretrained(config.sft_model_path, torch_dtype=policy_dtype)
 
-    if model_config.use_peft:
-        peft_config = get_peft_config(model_config)
-        policy = get_peft_model(policy, peft_config)
-        ref_policy = None
-    else:
-        ref_policy = AutoModelForCausalLM.from_pretrained(config.sft_model_path, torch_dtype=torch_dtype)
-
     ################
     # Dataset
     ################
-    raw_datasets = load_dataset(args.dataset_name)
+    raw_datasets = load_dataset(args.dataset_name, split={
+            "train":      f"train[:2048]",
+            "validation": f"{args.dataset_test_split}[:192]"
+        }, download_mode="reuse_dataset_if_exists")
+    
+    
     if config.sanity_check:
         for key in raw_datasets:
             raw_datasets[key] = raw_datasets[key].select(range(2048))
@@ -117,32 +126,26 @@ if __name__ == "__main__":
     train_dataset = raw_datasets[args.dataset_train_split]
     eval_dataset = raw_datasets[args.dataset_test_split]
 
-    train_dataset = prepare_dataset(train_dataset, tokenizer)
-    eval_dataset = prepare_dataset(eval_dataset, tokenizer)
     # filtering
-    train_dataset = train_dataset.filter(lambda x: x["lengths"] <= args.max_length)
-    eval_dataset = eval_dataset.filter(lambda x: x["lengths"] <= args.max_length)
     assert train_dataset[0]["input_ids"][-1] != tokenizer.eos_token_id, "The last token should not be an EOS token"
+
     ################
     # Training
     ################
 
-    if config.vllm and args.single:
-        TrainerCls = OnlineDPOSingleVLLMTrainer
-    elif config.vllm:
-        TrainerCls = OnlineDPOVLLMTrainer
+    if config.vllm:
+        TrainerCls = GRPOVLLMTrainer
     else:
-        TrainerCls = OnlineDPOTrainer
+        raise NotImplementedError
 
     trainer = TrainerCls(
         config=config,
         tokenizer=tokenizer,
+        processor=processor,
         policy=policy,
-        ref_policy=ref_policy,
-        reward_model=reward_model,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        callbacks=[WandbLogModelConfig(model_config)],
+        reward_fn=reward_fn,
     )
     trainer.train()
 
