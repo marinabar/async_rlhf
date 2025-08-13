@@ -1,13 +1,6 @@
-from vllm import ModelRegistry, MULTIMODAL_REGISTRY
-from .model import CADRecodeMMForCausalLM
-from .point_cloud import PointCloudProcessor
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm import ModelRegistry
+from .point_clouds import PointCloudPlugin
 
-def register():
-    ModelRegistry.register_model(
-        "Cadrille",
-        "cadrille_plugin.model:CADRecodeMMForCausalLM"
-    )
-    MULTIMODAL_REGISTRY.register_modality(
-        "point_cloud",  # name you'll use in multimodal_data
-        "cadrille_plugin.point_cloud:PointCloudProcessor"
-    )
+MULTIMODAL_REGISTRY.register_plugin(PointCloudPlugin())
+ModelRegistry.register_model("Cadrille", "cadrille_plugin.model:CadrilleForCausalLM")

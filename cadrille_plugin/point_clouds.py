@@ -1,43 +1,42 @@
-# my_plugin/point_cloud.py
+# cadrille_plugin/point_cloud_plugin.py
 import numpy as np
-from vllm.multimodal.base import MultiModalDataItem, MultiModalDataParser, MultiModalProcessor
+from vllm.multimodal.base import MultiModalPlugin, MultiModalInputs
+from vllm.inputs import InputContext
 
 N_POINTS = 256
 
+class PointCloudPlugin(MultiModalPlugin):
+    def get_data_key(self) -> str:
+        return "point_cloud"
 
-class PointCloudData(MultiModalDataItem):
-    def __init__(self, points, is_pc, is_img, n_points):
-        self.points = points
-        self.is_pc = is_pc
-        self.is_img = is_img
-        self.n_points = n_points
-
-class PointCloudParser(MultiModalDataParser):
-    def parse(self, item):
-        pc = item.get("points", None)
-        return PointCloudData(
-            points=pc,
-            is_pc=item.get("is_pc", pc is not None),
-            is_img=item.get("is_img", False),
-            n_points=item.get("n_points", pc.shape[0] if pc is not None else 0)
-        )
-
-class PointCloudProcessor(MultiModalProcessor):
-    def _get_data_parser(self):
-        return PointCloudParser()
-
-    def _process(self, data_list, **kwargs):
+    def _default_input_mapper(self, ctx: InputContext, data) -> MultiModalInputs:
+        items = data if isinstance(data, list) else [data]
         pcs, is_pc, is_img = [], [], []
-        for d in data_list:
-            if d.is_pc and d.points is not None:
-                pcs.append(d.points)
+        for item in items:
+            if isinstance(item, dict):
+                pc = item.get("points")
+                flag_pc = 1 if item["is_pc"] else 0
+                flag_img =  1 if item["is_img"] else 0
+            elif isinstance(item, np.ndarray):
+                pc, flag_pc, flag_img = item, True, False
             else:
-                pcs.append(np.zeros((N_POINTS, 3), dtype=np.float32))
-            is_pc.append(d.is_pc)
-            is_img.append(d.is_img)
-        # vLLM will move these to tensors/devices and pass to your model.forward(**kwargs)
-        return {
-            "point_clouds": pcs,
-            "is_pc": is_pc,
-            "is_img": is_img,
+                raise TypeError(f"Unsupported point_cloud item: {type(item)}")
+
+            arr = np.asarray(pc, dtype=np.float32) if (pc is not None and flag_pc == 1) else np.zeros((N_POINTS, 3), np.float32)
+
+            if arr.ndim != 2 or arr.shape[1] != 3:
+                raise TypeError("point_cloud.points must have shape (N, 3)")
+            pcs.append(arr)
+            is_pc.append(flag_pc)
+            is_img.append(flag_img)
+
+        out = {
+            "point_clouds": pcs if len(items) > 1 else pcs[0],
+            "is_pc":        is_pc if len(items) > 1 else is_pc[0],
+            "is_img":       is_img if len(items) > 1 else is_img[0],
         }
+        return MultiModalInputs(out)
+
+    def _default_max_multimodal_tokens(self, ctx: InputContext) -> int:
+        # bookkeeping only; not text tokens
+        return 1
