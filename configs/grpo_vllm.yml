@@ -32,7 +32,6 @@ logging_steps: 100
 
 # ---- model paths ----
 sft_model_path: Qwen/Qwen2.5-3B-Instruct 
-sft_model_path: Qwen/Qwen2.5-3B-Instruct 
 
 # ---- saves/eval ----
 save_strategy: steps
@@ -43,4 +42,5 @@ save_generations: false
 
 sanity_check: false
 push_to_hub: False
+seed: 16
 

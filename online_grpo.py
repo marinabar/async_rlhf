@@ -1,26 +1,26 @@
 import multiprocessing
 import os
 from dataclasses import dataclass, field
-from typing import Optional
 
 import torch
 from accelerate import PartialState
-from datasets import load_dataset
-from peft import get_peft_model
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    AutoProcessor
 )
 from trl import ModelConfig
 from trl.trainer.utils import get_peft_config
 
 from src.grpo_trainer import GRPOVLLMConfig, GRPOVLLMTrainer
+from utils_async_rewards import init_pool
 from src.utils import TRLParser
-
+from cadrille_plugin.cadrille import Cadrille
+from cad_dataset import RealDatasetMM
 import numpy as np
 
 os.environ["NCCL_CUMEM_ENABLE"] = "0"
-
+SEED = 16
 
 @dataclass
 class ScriptArguments:
@@ -30,11 +30,8 @@ class ScriptArguments:
     dataset_name: str = field(default=None, metadata={"help": "the dataset name"})
     dataset_train_split: str = field(default="train", metadata={"help": "the name of the training set of the dataset"})
     dataset_test_split: str = field(default="test", metadata={"help": "the name of the training set of the dataset"})
-    max_length: int = field(default=512, metadata={"help": "The maximum sequence length for SFT Trainer"})
-
-    wandb_run_id: str = None
-    single: bool = field(default=False)
-
+    train_mode: str = "img"
+    train_size: int = None
 
 def prepare_dataset(dataset, tokenizer):
     """
@@ -76,10 +73,11 @@ def reward_fn(completions, answers = None) -> list[float]:
 
 
 if __name__ == "__main__":
+
     parser = TRLParser((ScriptArguments, GRPOVLLMConfig, ModelConfig))
     args, config, model_config = parser.parse_args_and_config()
-    print(f"Starting run with the configuration")
-
+    torch.manual_seed(config.seed)
+    torch.cuda.manual_seed_all(config.seed)
     ################
     # Model & Tokenizer
     ################
@@ -96,38 +94,17 @@ if __name__ == "__main__":
         if model_config.torch_dtype in ["auto", None]
         else getattr(torch, model_config.torch_dtype)
     )
-    # fp16 is mixed precision and only the inference models (reward and ref) can have fp16 dtype
-    policy_dtype = torch_dtype if torch_dtype != torch.float16 else torch.float32
-    policy = AutoModelForCausalLM.from_pretrained(config.sft_model_path, torch_dtype=policy_dtype)
+    init_pool(8)
+    policy = Cadrille.from_pretrained(
+        config.sft_model_path,
+        torch_dtype=torch.bfloat16,
+        attn_implementation="flash_attention_2")
 
     ################
     # Dataset
     ################
-    raw_datasets = load_dataset(args.dataset_name, split={
-            "train":      f"train[:2048]",
-            "validation": f"{args.dataset_test_split}[:192]"
-        }, download_mode="reuse_dataset_if_exists")
-    
-    
-    if config.sanity_check:
-        for key in raw_datasets:
-            raw_datasets[key] = raw_datasets[key].select(range(2048))
-        config.push_to_hub = False
-        config.report_to = ""
-        config.save_strategy = "no"
-        config.save_generations = False
-        config.num_sample_generations = 0
-        config.logging_steps = 1
-        # config.per_device_train_batch_size = 8
-        # config.gradient_accumulation_steps = 8
-        # nproc = PartialState().num_processes
-        # config.total_episodes = 64 * nproc * 5
-
-    train_dataset = raw_datasets[args.dataset_train_split]
-    eval_dataset = raw_datasets[args.dataset_test_split]
-
-    # filtering
-    assert train_dataset[0]["input_ids"][-1] != tokenizer.eos_token_id, "The last token should not be an EOS token"
+    eval_data_deepcad = RealDatasetMM(path=f'/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_test', file_name='test.pkl', n_points=256, size=1000)
+    train_data = RealDatasetMM(path=f'/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_fusion_train', file_name='train_small.pkl', n_points=256, mode=config.train_mode, noise_scale_pc=0.01, size=config.train_size)
 
     ################
     # Training
@@ -143,13 +120,13 @@ if __name__ == "__main__":
         tokenizer=tokenizer,
         processor=processor,
         policy=policy,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
+        train_dataset=train_data,
+        eval_dataset=None,
         reward_fn=reward_fn,
     )
     trainer.train()
-
-    if not config.sanity_check:
+    
+    if True:
         trainer.save_model(config.output_dir)
         if config.push_to_hub:
             trainer.push_to_hub()

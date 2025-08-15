@@ -1,20 +1,17 @@
-from vllm.model_executor.models.qwen2_vl import Qwen2VLForConditionalGeneration as VllmQwen2VL
+from vllm.model_executor.models.qwen2_vl import Qwen2VLForConditionalGeneration, Qwen2VLMultiModalProcessor, Qwen2VLProcessingInfo, Qwen2VLDummyInputsBuilder
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from .cadrille import Cadrille
 from vllm import ModelRegistry
 from transformers import AutoProcessor
+from .point_clouds import PCProcessor
 
-@MULTIMODAL_REGISTRY.register_input_mapper("image")
-@MULTIMODAL_REGISTRY.register_input_mapper("video")
-@MULTIMODAL_REGISTRY.register_input_mapper("point_cloud")
-@MULTIMODAL_REGISTRY.register_max_multimodal_tokens("point_cloud", 520)
-@MULTIMODAL_REGISTRY.register_max_multimodal_tokens("video", 1280)
-@MULTIMODAL_REGISTRY.register_max_multimodal_tokens("image", 1280)
-class CadrilleForCausalLM(VllmQwen2VL):
-    
+
+@MULTIMODAL_REGISTRY.register_processor(PCProcessor,
+                                        info=Qwen2VLProcessingInfo,
+                                        dummy_inputs=Qwen2VLDummyInputsBuilder)
+class CadrilleForCausalLM(Qwen2VLForConditionalGeneration):
     @classmethod
     def from_engine_args(cls, engine_args, **kwargs):
-        # Load your Cadrille instead of HF auto loader
         model = Cadrille.from_pretrained(
             engine_args.model,  # path to safetensors + config.json
             torch_dtype=engine_args.dtype,
@@ -54,6 +51,5 @@ class CadrilleForCausalLM(VllmQwen2VL):
             p = self.model.point_encoder.projection.weight
             t = pc_w.to_torch(dtype=p.dtype, device=p.device) if hasattr(pc_w, "to_torch") else pc_w.to(p.dtype).to(p.device)
             p.copy_(t, non_blocking=True)
-
 
 

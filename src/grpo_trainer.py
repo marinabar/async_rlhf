@@ -40,83 +40,12 @@ from trl.trainer.utils import (
 )
 from vllm import LLM, SamplingParams
 
-from src.vllm_utils import vllm_single_gpu_patch
+import sys
+sys.path.append("/workspace-SR008.nfs2/users/barannikov/async_rlhf") 
+
+from src.vllm_utils import patch_uniproc_executor_for_device
 from src.online_dpo_trainer import OnlineDPOConfig
-
-def create_completion_mask(completion_ids, eos_token_id):
-    """
-    Creates a mask for completion tokens that excludes tokens after the EOS token.
-    """
-    is_eos = completion_ids == eos_token_id
-    eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=completion_ids.device)
-    mask_exists = is_eos.any(dim=1)
-    eos_idx[mask_exists] = is_eos.int().argmax(dim=1)[mask_exists]
-    sequence_indices = torch.arange(is_eos.size(1), device=completion_ids.device).expand(is_eos.size(0), -1)
-    return (sequence_indices <= eos_idx.unsqueeze(1)).int()
-
-
-
-
-
-def to_vllm_requests(batch, processor, n_points=256):
-
-    """
-    Turn a batch of RealDatasetMM items into vLLM request dicts.
-    """
-    requests = []
-    reward_meta = []
-    is_pc = [0] * len(batch)
-    is_img = [0] * len(batch)
-
-    for i, m in enumerate(batch):
-        if 'video' in m.keys():
-            is_img[i] = 1
-            messages = [{
-                'role': 'user',
-                'content': [
-                    {'type': 'video', 'video': m['video'], 'fps': 1.0},
-                    {'type': 'text', 'text': m['description']}
-                ]
-            }]
-        else:
-            if 'point_cloud' in m.keys():
-                is_pc[i] = 1
-            messages = [{
-                'role': 'user',
-                'content': [
-                    {'type': 'text', 'text': m['description']}
-                ]
-            }]        
-        prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        image_inputs, video_inputs = process_vision_info(messages)
-        if is_pc[i]:
-            points_inputs = ''.join(n_points * [processor.tokenizer.pad_token])
-            prompt = points_inputs + prompt
-
-        mm = {}
-        if image_inputs is not None:
-            mm["image"] = image_inputs
-        if video_inputs is not None:
-            mm["video"] = video_inputs
-        if is_pc[i]:            
-            pc = m["point_cloud"].astype(np.float32)
-            mm["point_cloud"] = {
-                "points": pc,
-                "is_pc": True,
-                "is_img": has_img,
-                "n_points": P,
-            }
-
-        requests.append({"prompt": prompt, "multi_modal_data": mm})
-
-        reward_meta.append({
-            "mesh": m.get("mesh"),          # keep as CPU object; do not move to GPU
-            "mesh_path": m.get("mesh_path"),
-            "idx": m.get("idx"),
-        })
-
-    return requests, reward_meta
-
+from src.tensor_utils import to_vllm_requests, format_trainer_input, compute_log_probs, create_completion_mask, get_top_samples, selective_log_softmax
 
 
 
@@ -176,6 +105,8 @@ class GRPOVLLMConfig(OnlineDPOConfig):
     vllm_device: str = None
     "default will put it on accelerate.num_processes + 1"
     vllm_gpu_memory_utilization: float = 0.9
+    train_mode = "img"
+    train_size = None
 
 
 class GRPOVLLMTrainer(RLOOTrainer):
@@ -215,6 +146,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         self.data_collator = data_collator
         self.eval_dataset = eval_dataset
         self.optimizer, self.lr_scheduler = optimizers
+        self.optimizer_cls_and_kwargs = None
 
         #########
         # calculate various batch sizes
@@ -249,17 +181,19 @@ class GRPOVLLMTrainer(RLOOTrainer):
         args.num_updates = self.num_batches * args.num_mini_batches * args.num_ppo_epochs
         self.local_seed = args.seed + accelerator.process_index * 100003  # Prime
 
-        args.rloo_k = config.num_generations
-        # assert args.rloo_k == 2, "currently only support 2"
-        assert args.rloo_k >= 2
+        args.num_generations = config.num_generations
+        self.processing_class = tokenizer 
+        # assert args.num_generations == 2, "currently only support 2"
+        assert args.num_generations >= 2
         self.local_dataloader_batch_size = args.local_batch_size
 
 
         #########
         # setup model, optimizer, and others
         #########
+        """"
         for module in [policy]:
-            disable_dropout_in_model(module)
+            disable_dropout_in_model(module)"""
         self.model = policy
         self.create_optimizer_and_scheduler(num_training_steps=self.num_batches)
 
@@ -308,15 +242,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         # see https://gist.github.com/vwxyzjn/2581bff1e48e185e0b85b6dfe1def79c
         torch.manual_seed(args.seed)
         self.model, self.optimizer, self.dataloader = accelerator.prepare(self.model, self.optimizer, self.dataloader)
-        torch.manual_seed(self.local_seed)  # reset the local seed again
-
-        self.eval_dataloader = DataLoader(
-            self.eval_dataset,
-            batch_size=args.per_device_eval_batch_size,
-            drop_last=True,
-            collate_fn=DataCollatorWithPadding(self.tokenizer),
-        )  # no need to shuffle eval dataset
-        self.eval_dataloader = accelerator.prepare(self.eval_dataloader)
+        torch.manual_seed(self.local_seed)
 
 
     def train(self):
@@ -342,7 +268,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         stats_shape = (args.num_ppo_epochs, args.num_mini_batches, args.gradient_accumulation_steps)
         loss_stats = torch.zeros(stats_shape, device=device)
 
-        optimize_model_memory(model.module)
+        optimize_model_memory(accelerator.unwrap_model(model))
 
         model.train()
         self.state.max_steps = args.num_updates
@@ -382,6 +308,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
             # wait for vllm engine to have started
             ready = threading.Event()
 
+            print("Accelerator device:", device)
             thread = threading.Thread(
                 target=vllm_generate,
                 args=(
@@ -401,16 +328,19 @@ class GRPOVLLMTrainer(RLOOTrainer):
             ready.wait()
 
         if self.args.sync:
-            next_queries = None
+            next_trainer_inputs = None
         else:
-            # send first batch of data to actor    batch = next(iter_dataloader)                                   # list of raw samples
-            requests, _ = to_vllm_requests(batch, self.processor)
-            prompts = [r["prompt"] for r in requests]
-            tok = tokenizer(prompts, padding=True, return_tensors="pt")
-            next_queries = tok.input_ids.to(device).repeat(args.rloo_k, 1)
+            # send first batch of data to actor
+            batch = next(iter_dataloader)                                   # list of raw samples
+            requests, inputs, reward_meta, is_pc, is_img = to_vllm_requests(batch, self.processor)
+
+            point_cloud_mm = [r["point_cloud"] for r in requests]
+
+            next_trainer_inputs = format_trainer_input(inputs, point_cloud_mm, is_pc, is_img, device,
+                                      num_generations=args.num_generations)
 
             # replicate requests for vllm engine
-            reqs_k = [r for r in requests for _ in range(args.rloo_k)]
+            reqs_k = [r for r in requests for _ in range(args.num_generations)]
             g_requests_list = gather_object(reqs_k)
             if accelerator.is_main_process:
                 param_prompt_Q.put((None, g_requests_list))
@@ -418,26 +348,29 @@ class GRPOVLLMTrainer(RLOOTrainer):
         self.control = self.callback_handler.on_train_begin(args, self.state, self.control)
         
         for batch_num in range(1, self.num_batches + 1):
-            queries = next_queries
+            batch = next(iter_dataloader)
+            trainer_inputs = next_trainer_inputs
             self.state.episode += args.batch_size
             self.lr_scheduler.step()
 
             vllm_responses = torch.zeros(
-                (args.batch_size * args.rloo_k, args.response_length),
-                device=accelerator.device, dtype=torch.long,
+                (args.batch_size * args.num_generations, args.response_length),
+                device=device, dtype=torch.long,
             )
 
-            with torch.no_grad():                               # list of raw samples
-                requests, reward_meta = to_vllm_requests(batch, self.processor)
-                prompts = [r["prompt"] for r in requests]
-                tok = tokenizer(prompts, padding=True, return_tensors="pt")
-                next_queries = tok.input_ids.to(device).repeat(args.rloo_k, 1)
+            with torch.no_grad():
+                requests, inputs, reward_meta, is_pc, is_img = to_vllm_requests(batch, self.processor)
+                point_cloud_mm = [r["point_cloud"] for r in requests]
+
+                next_trainer_inputs = format_trainer_input(inputs, point_cloud_mm, is_pc, is_img, device,
+                                        num_generations=args.num_generations)
                 
                 if self.args.sync:
-                    queries = next_queries
+                    trainer_inputs = next_trainer_inputs
 
-                reqs_k = [r for r in requests for _ in range(args.rloo_k)]
+                reqs_k = [r for r in requests for _ in range(args.num_generations)]
                 g_requests_list = gather_object(reqs_k)
+                # send new prompts for generation and receive output ids from llm
                 if accelerator.is_main_process:
                     model_named_parameters = accelerator._get_named_parameters(model)
                     param_prompt_Q.put((model_named_parameters.items(), g_requests_list))
@@ -452,53 +385,55 @@ class GRPOVLLMTrainer(RLOOTrainer):
                 batch_start_time = time.time()
                 broadcast(vllm_responses, 0)
                 local_vllm_responses = vllm_responses[
-                    accelerator.local_process_index * queries.shape[0] :
-                    (accelerator.local_process_index + 1) * queries.shape[0]
+                    accelerator.local_process_index * trainer_inputs["input_ids"].shape[0] :
+                    (accelerator.local_process_index + 1) * trainer_inputs["input_ids"].shape[0]
                 ]
 
                 # ===== GRPO rollouts =====
-                context_length = queries.shape[1]
-                input_ids = torch.cat([queries, local_vllm_responses], dim=1)               # [B, Q+R]
+                prompt_ids = trainer_inputs["input_ids"]
+                context_length = prompt_ids.shape[1]
+                
+                input_ids = torch.cat([prompt_ids, local_vllm_responses], dim=1)
                 comp_mask  = create_completion_mask(local_vllm_responses, tokenizer.eos_token_id).to(device)  # [B, R]
                 comp_mask  = comp_mask * (local_vllm_responses != 0).int()                  # drop DUMMY pads
-                attn_mask  = torch.cat([(queries != tokenizer.pad_token_id).long(), comp_mask], dim=1)        # [B, Q+R]
-                keep_len   = local_vllm_responses.size(1)
+                attn_mask  = torch.cat([(prompt_ids != tokenizer.pad_token_id).long(), comp_mask], dim=1)        # [B, Q+R]
 
                 # decode trimmed completions for reward_fn
                 trimmed = [seq[mask.bool()] for seq, mask in zip(local_vllm_responses, comp_mask)]
                 decoded = [tokenizer.decode(t, skip_special_tokens=True) for t in trimmed]
 
                 rewards = torch.tensor(self.reward_fn(decoded, None), device=device, dtype=torch.float32)
-                N = rewards.numel() // args.rloo_k
-                rewards = rewards.view(N, args.rloo_k)
-                mean_r  = rewards.mean(dim=1, keepdim=True)
-                adv     = rewards - mean_r
 
-                if self.args.top_samples and self.args.top_samples < args.rloo_k:
-                    _, top_idx = torch.topk(adv.abs(), self.args.top_samples, dim=1)
-                    rows = torch.arange(N, device=device).unsqueeze(1).expand(-1, self.args.top_samples)
-                    flat = (rows * args.rloo_k + top_idx).reshape(-1)
-                else:
-                    flat = torch.arange(N * args.rloo_k, device=device)
+                sel_inputs, sel_adv, sel_resp = get_top_samples(
+                    rewards, 
+                    input_ids, attn_mask, comp_mask, trainer_inputs["point_clouds"], 
+                    local_vllm_responses, trainer_inputs["is_pc"], trainer_inputs["is_img"], trainer_inputs["pixel_values_videos"], trainer_inputs["video_grid_thw"], 
+                    args.num_generations, device, top_k=args.top_samples
+                )
 
-                sel_input = input_ids[flat]
-                sel_attn  = attn_mask[flat]
-                sel_resp  = local_vllm_responses[flat]
-                sel_mask  = comp_mask[flat]
-                sel_adv   = adv.view(-1)[flat]
                 keep_len  = sel_resp.size(1)
-
+                logits_to_keep = keep_len
                 # baseline log-probs (frozen this batch)
-                with torch.no_grad():
-                    out = forward(model, sel_input, tokenizer.pad_token_id)     # TRL util
-                    logits = out.logits[:, context_length-1:context_length-1+keep_len, :]     # [B, R, V]
-                    tok_lp = F.log_softmax(logits, dim=-1).gather(2, sel_resp.unsqueeze(-1)).squeeze(-1)  # [B, R]
-                    tok_lp = tok_lp * sel_mask
-                    old_lp = tok_lp.sum(dim=1) / (sel_mask.sum(dim=1) + 1e-12)               # per-seq
+                with torch.no_grad():       
+                        out = forward(
+                            model,
+                            input_ids=sel_inputs["input_ids"].clone(),
+                            attention_mask=sel_inputs["attention_mask"].clone(),
+                            point_clouds=sel_inputs["point_clouds"].clone(),
+                            is_pc=sel_inputs["is_pc"].clone(),
+                            is_img=sel_inputs["is_img"].clone(),
+                            pixel_values_videos=sel_inputs["pixel_values_videos"].clone() if sel_inputs["pixel_values_videos"] is not None else None,
+                            video_grid_thw=sel_inputs["video_grid_thw"].clone() if sel_inputs["video_grid_thw"] is not None else None,
+                        )
+                        input_ids = sel_inputs["input_ids"][:, -logits_to_keep:]
+                        logits = out.logits
+                        logits = logits[:, -logits_to_keep:, :]
+                        token_log_probs = selective_log_softmax(logits, input_ids)              # per-seq
 
-            del sel_attn, out, logits, tok_lp
+
+            del out, logits, tok_lp
             # ===== GRPO updates (with Accelerate accumulation) =====
-            idx = torch.arange(sel_input.size(0), device=device)
+            idx = torch.arange(sel_inputs["input_ids"].size(0), device=device)
             mini_batches = torch.split(idx, args.per_device_train_batch_size)
 
             avg_loss = 0.0
@@ -508,23 +443,38 @@ class GRPOVLLMTrainer(RLOOTrainer):
                 total_loss_in_iter = 0.0
 
                 for mi in mini_batches:
-                    with accelerator.accumulate(model):
-                        out = forward(model, sel_input[mi], tokenizer.pad_token_id)
-                        logits = out.logits[:, context_length-1:context_length-1+keep_len, :]
-                        tok_lp = F.log_softmax(logits, dim=-1).gather(2, sel_resp[mi].unsqueeze(-1)).squeeze(-1)
-                        tok_lp = tok_lp * sel_mask[mi]
-                        new_lp = tok_lp.sum(dim=1) / (sel_mask[mi].sum(dim=1) + 1e-12)
+                    with accelerator.accumulate(model):            
+                        out = forward(
+                            model,
+                            input_ids=sel_inputs["input_ids"][mi].clone(),
+                            attention_mask=sel_inputs["attention_mask"][mi].clone(),
+                            point_clouds=sel_inputs["point_clouds"][mi].clone(),
+                            is_pc=sel_inputs["is_pc"][mi].clone(),
+                            is_img=sel_inputs["is_img"][mi].clone(),
+                            pixel_values_videos=sel_inputs["pixel_values_videos"][mi].clone() if sel_inputs["pixel_values_videos"] is not None else None,
+                            video_grid_thw=sel_inputs["video_grid_thw"][mi].clone() if sel_inputs["video_grid_thw"] is not None else None,
+                        )
+                        input_ids = sel_inputs["input_ids"][:, -logits_to_keep:]
+                        logits = out.logits
+                        logits = logits[:, -logits_to_keep:, :]
+                        token_log_probs = selective_log_softmax(logits, input_ids)
 
-                        ratio = torch.exp(new_lp - old_lp[mi])
+                        ratio = torch.exp(token_log_probs - old_log_probs[mi])
                         surr1 = ratio * sel_adv[mi]
                         surr2 = torch.clamp(ratio, 1 - self.args.epsilon_low, 1 + self.args.epsilon_high) * sel_adv[mi]
-                        loss  = -torch.minimum(surr1, surr2).mean() / len(mini_batches)
+                        per_token_loss = torch.min(surr1, surr2)
+
+
+                        loss = -torch.clamp(torch.nan_to_num(((per_token_loss * sel_inputs["completion_mask"][mi]).sum(dim=1) / sel_inputs["completion_mask"][mi].sum(dim=1)), 0, 0,
+                                                0), min=-10, max=10).mean()
+                        
 
                         total_loss_in_iter += loss.item()
+
                         accelerator.backward(loss)
                     
-                    del out, logits, tok_lp, new_lp, ratio, surr1, surr2, loss
-                torch.cuda.empty_cache()
+                    del logits, token_log_probs, ratio, surr1, surr2, loss
+
                 norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.1)
                 optimizer.step()
                 wait = time.perf_counter() - t0
@@ -537,7 +487,9 @@ class GRPOVLLMTrainer(RLOOTrainer):
                     )
 
                 self.state.global_step += 1
+
                 self.control = self.callback_handler.on_step_end(args, self.state, self.control)
+
                 if self.control.should_save:
                     self._save_checkpoint(model, trial=None, metrics=None)
                     self.control = self.callback_handler.on_save(self.args, self.state, self.control)
@@ -579,20 +531,25 @@ def vllm_generate(
     temperature: float,
     response_length: int,
     ready
-):
-    vllm_single_gpu_patch()
+    ):
+    
+    import sys
+    sys.path.append("/workspace-SR008.nfs2/users/barannikov/async_rlhf")  # parent of cadrille_plugin
+    import cadrille_plugin
+
+    patch_uniproc_executor_for_device()
+
     generation_config = SamplingParams(
         temperature=(temperature + 1e-7),
         top_p=1.0,
         max_tokens=response_length,
         stop_token_ids=[],
         include_stop_str_in_output=True,
+        logprobs=1
     )
 
     llm = LLM(
         model=model_name_or_path,
-        revision="main",
-        tokenizer_revision="main",
         tensor_parallel_size=1,
         device=vllm_device,
         dtype=vllm_dtype,
@@ -622,7 +579,7 @@ def vllm_generate(
             prompts.append(entry["prompt"])
             mms.append(entry.get("multi_modal_data"))
         """
-
+        print(f"g_requests_list {g_requests_list}")
         outputs = llm.generate(g_requests_list, sampling_params=generation_config, use_tqdm=False)
         if i % logging_steps == 0:
             print(

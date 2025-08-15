@@ -1,11 +1,7 @@
 output_global_parent_dir: results
-output_dir: grpo_test_qwen
-run_name: grpo_test_qwen
+output_dir: grpo_test_cadrille0
+run_name: grpo_test_cadrille0
 report_to: comet_ml
-
-dataset_name: vwxyzjn/summarize_from_feedback_tldr_3_filtered_oai_preprocessing_1706381144
-dataset_test_split: validation
-max_length: 512
 
 # ---- GRPO settings ----
 num_generations: 16         # per prompt
@@ -16,7 +12,7 @@ batch_updates: 3
 vllm_gpu_memory_utilization: 0.7
 
 # ---- rollout/generation ----
-response_length: 53
+response_length: 400
 temperature: 1.0
 vllm: true
 bf16: true
@@ -32,7 +28,6 @@ logging_steps: 100
 
 # ---- model paths ----
 sft_model_path: /workspace-SR008.nfs2/users/barannikov/cadrille/models/cadrille
-sft_model_path: /workspace-SR008.nfs2/users/barannikov/cadrille/models/cadrille
 
 # ---- saves/eval ----
 save_strategy: steps
@@ -41,6 +36,9 @@ hub_strategy: end
 num_sample_generations: 0
 save_generations: false
 
-sanity_check: false
+
 push_to_hub: False
 
+# ---- dataset faetures 
+train_mode: img
+train_size: null
