@@ -3,7 +3,7 @@ debug: false
 distributed_type: MULTI_GPU
 mixed_precision: bf16
 num_machines: 1
-num_processes: 4     # + one GPU for vLLM
+num_processes: 3     # + one GPU for vLLM
 machine_rank: 0
 rdzv_backend: static
 same_network: true

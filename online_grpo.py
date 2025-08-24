@@ -9,11 +9,31 @@ from transformers import (
     AutoTokenizer,
     AutoProcessor
 )
+
+"""
+from transformers import AutoImageProcessor, AutoProcessor, Qwen2VLImageProcessor
+# 1) Force AutoImageProcessor to use slow
+_orig_aip = AutoImageProcessor.from_pretrained
+def _aip_force_slow(path, *args, **kwargs):
+    kwargs["use_fast"] = False
+    proc = _orig_aip(path, *args, **kwargs)
+    # If a Fast instance still slipped through, rebuild as slow
+    if proc.__class__.__name__ == "Qwen2VLImageProcessorFast":
+        proc = Qwen2VLImageProcessor(**proc.to_dict())
+    return proc
+AutoImageProcessor.from_pretrained = staticmethod(_aip_force_slow)
+
+# 2) Ensure AutoProcessor also requests slow image processor
+_orig_ap = AutoProcessor.from_pretrained
+def _ap_force_slow(path, *args, **kwargs):
+    kwargs.setdefault("use_fast", False)
+    return _orig_ap(path, *args, **kwargs)
+AutoProcessor.from_pretrained = _ap_force_slow"""
+
 from trl import ModelConfig
 from trl.trainer.utils import get_peft_config
 
 from src.grpo_trainer import GRPOVLLMConfig, GRPOVLLMTrainer
-from utils_async_rewards import init_pool
 from src.utils import TRLParser
 from cadrille_plugin.cadrille import Cadrille
 from cad_dataset import RealDatasetMM
@@ -33,43 +53,7 @@ class ScriptArguments:
     train_mode: str = "img"
     train_size: int = None
 
-def prepare_dataset(dataset, tokenizer):
-    """
-    pre tokenize dataset
-    """
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"
 
-    def tokenize(batch):
-        queries = batch["query"]
-        # If the tokenizer exposes a chat template, use it
-        if hasattr(tokenizer, "apply_chat_template"):
-            texts = [
-                tokenizer.apply_chat_template(
-                    [{"role": "user", "content": q}],
-                    add_generation_prompt=True,  # puts the assistant prefix
-                    tokenize=False,
-                )
-                for q in queries
-            ]
-        else:
-            texts = queries
-
-        enc = tokenizer(texts, padding=False)
-        ids = enc["input_ids"]
-        return {"input_ids": ids, "lengths": [len(x) for x in ids]}
-
-    return dataset.map(
-        tokenize,
-        batched=True,
-        remove_columns=dataset.column_names,
-        num_proc=multiprocessing.cpu_count(),
-    )
-
-def reward_fn(completions, answers = None) -> list[float]:
-    rewards = np.random.randint(0, 10, size=len(completions))
-    return rewards
 
 
 if __name__ == "__main__":
@@ -81,12 +65,14 @@ if __name__ == "__main__":
     ################
     # Model & Tokenizer
     ################
-    
-    processor = AutoProcessor.from_pretrained("Qwen/Qwen2-VL-2B-Instruct",
-                                              min_pixels=256 * 28 * 28,
-                                              max_pixels=1280 * 28 * 28,
-                                              padding_side="left",
-                                              )
+    processor = AutoProcessor.from_pretrained(config.sft_model_path, padding='longest')    
+    processor.tokenizer.padding_side = "left"
+
+    processor.image_processor.size.update({
+        "shortest_edge": 3136,
+        "longest_edge": 12845056,
+    })
+
     tokenizer = processor.tokenizer
 
     torch_dtype = (
@@ -94,7 +80,7 @@ if __name__ == "__main__":
         if model_config.torch_dtype in ["auto", None]
         else getattr(torch, model_config.torch_dtype)
     )
-    init_pool(8)
+    
     policy = Cadrille.from_pretrained(
         config.sft_model_path,
         torch_dtype=torch.bfloat16,
@@ -104,7 +90,7 @@ if __name__ == "__main__":
     # Dataset
     ################
     eval_data_deepcad = RealDatasetMM(path=f'/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_test', file_name='test.pkl', n_points=256, size=1000)
-    train_data = RealDatasetMM(path=f'/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_fusion_train', file_name='train_small.pkl', n_points=256, mode=config.train_mode, noise_scale_pc=0.01, size=config.train_size)
+    train_data = RealDatasetMM(path=f'/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_fusion_train', file_name='train_small.pkl', n_points=256, mode=config.data_train_mode, noise_scale_pc=0.01, size=config.data_train_size)
 
     ################
     # Training
@@ -122,7 +108,6 @@ if __name__ == "__main__":
         policy=policy,
         train_dataset=train_data,
         eval_dataset=None,
-        reward_fn=reward_fn,
     )
     trainer.train()
     

@@ -77,7 +77,6 @@ class Cadrille(Qwen2VLForConditionalGeneration):
     def freeze_pc(self):
         for param in self.point_encoder.parameters():
             param.requires_grad = False
-
     def forward(
             self,
             input_ids=None,
@@ -100,6 +99,7 @@ class Cadrille(Qwen2VLForConditionalGeneration):
             is_pc=None,
             is_img=None, **kwargs):
 
+                
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -187,7 +187,7 @@ class Cadrille(Qwen2VLForConditionalGeneration):
                     delta = delta.to(position_ids.device)
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
-                    
+
         outputs = self.model(
             input_ids=None,
             position_ids=position_ids,
@@ -198,7 +198,7 @@ class Cadrille(Qwen2VLForConditionalGeneration):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
-            cache_position=cache_position, **kwargs
+            cache_position=cache_position,**kwargs
         )
 
         hidden_states = outputs[0]
@@ -392,6 +392,7 @@ class CADRecodeMM(Qwen2VLForConditionalGeneration):
         if not return_dict:
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
+
 
         return Qwen2VLCausalLMOutputWithPast(
             loss=loss,

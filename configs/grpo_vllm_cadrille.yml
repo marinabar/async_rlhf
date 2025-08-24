@@ -5,15 +5,15 @@ report_to: comet_ml
 
 # ---- GRPO settings ----
 num_generations: 16         # per prompt
-epsilon_high: 0.2
-epsilon_low: 0.2
+epsilon_high: 0.1
+epsilon_low: 0.1
 top_samples: 4
 batch_updates: 3
-vllm_gpu_memory_utilization: 0.7
+vllm_gpu_memory_utilization: 0.9
 
 # ---- rollout/generation ----
-response_length: 400
-temperature: 1.0
+response_length: 600
+temperature: 1
 vllm: true
 bf16: true
 
@@ -21,10 +21,11 @@ bf16: true
 total_episodes: null
 num_ppo_epochs: 1           # keep = 1 for GRPO
 num_mini_batches: 1
-per_device_train_batch_size: 2
+per_device_train_batch_size: 8
 gradient_accumulation_steps: 1
-learning_rate: 3.0e-6
+learning_rate: 1.0e-5
 logging_steps: 100
+num_train_epochs: 20
 
 # ---- model paths ----
 sft_model_path: /workspace-SR008.nfs2/users/barannikov/cadrille/models/cadrille
@@ -40,5 +41,11 @@ save_generations: false
 push_to_hub: False
 
 # ---- dataset faetures 
-train_mode: img
-train_size: null
+data_train_mode: img
+data_train_size: null
+
+# ----- reward parameters
+iou_coef: 10
+cd_coef: 0
+auc_coef: 0
+failure_reward: -10

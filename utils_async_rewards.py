@@ -113,13 +113,13 @@ def compound_to_mesh(compound):
     return trimesh.Trimesh([(v.x, v.y, v.z) for v in vertices], faces)
 
 
-def code_to_mesh_and_brep_less_safe(code_str):
+def code_to_mesh_and_brep_less_safe(code_str, var_name):
     safe_ns = {"cq": cq}
     ns=safe_ns.copy()
     #print(f"Executing code {code_str}")
     try:
         exec(code_str, ns)
-        mesh = compound_to_mesh(ns["r"].val())
+        mesh = compound_to_mesh(ns[var_name].val())
         # export files if needed
         # mesh.export(mesh_path)
         return mesh
@@ -128,17 +128,18 @@ def code_to_mesh_and_brep_less_safe(code_str):
         return None
 
 
-def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed"):
+def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var_name="r"):
 
     gt_file = os.path.abspath(gt_file)
     base_file = os.path.basename(gt_file).rsplit('.stl', 1)[0]
+
 
     #print(f"computing metrics for file: {gt_file}", flush=True)
     
     #t_cad = time.perf_counter()
     try:
         # execute cadquery code
-        pred_mesh = code_to_mesh_and_brep_less_safe(text)
+        pred_mesh = code_to_mesh_and_brep_less_safe(text, var_name=var_name)
     except Exception as e:
         return dict(file_name=base_file, cd=None, iou=None, auc=None)
     #print(f"[TIME] cad_exec: {time.perf_counter()-t_cad:.3f}s on worker pid={os.getpid()}")
@@ -162,7 +163,7 @@ def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed"):
 
         iou = compute_iou(gt_mesh, pred_mesh)
 
-        auc, _, _ = compute_normals_metrics(gt_mesh, pred_mesh, n_points=n_points, tol=2)
+        #auc, _, _ = compute_normals_metrics(gt_mesh, pred_mesh, n_points=n_points, tol=2)
 
     except Exception as e:
         print(f"error for {base_file}: {e}", flush=True)
@@ -238,12 +239,12 @@ def _run_child(conn, arg):
         conn.close()
 
 
-def get_metrics_from_texts(texts, meshes, max_workers= None, normalize="fixed"):
+def get_metrics_from_texts(texts, meshes, max_workers= None, normalize="fixed", var_name="r"):
     #t0 = time.perf_counter()
     #print(f"Example of one generated code : {texts[0]}")
     n_points = 8192
     args = [
-        (text, gt, n_points, normalize)
+        (text, gt, n_points, normalize, var_name)
         for text, gt in zip(texts, meshes)
     ]
     async_results = [POOL.apply_async(timed_process_text, args=(arg,)) for arg in args]

@@ -6,10 +6,10 @@ import copy
 import os
 
 import numpy as np
+from PIL import Image
 from qwen_vl_utils import process_vision_info
 
 def to_vllm_requests(batch, processor, n_points=256):
-
     """
     Turn a batch of RealDatasetMM items into vLLM request dicts.
     """
@@ -17,31 +17,31 @@ def to_vllm_requests(batch, processor, n_points=256):
     is_pc = [0] * len(batch)
     is_img = [0] * len(batch)
     texts = []
-    image_inputs = []
-    video_inputs = []
+    messages = []
     point_clouds = []
 
     for i, m in enumerate(batch):
         if 'video' in m.keys():
             is_img[i] = 1
-            messages = [{
+            message = [{
                 'role': 'user',
                 'content': [
                     {'type': 'video', 'video': m['video'], 'fps': 1.0},
                     {'type': 'text', 'text': m['description']}
                 ]
             }]
+            #base_file = os.path.basename(m.get("mesh_path")).rsplit('.stl', 1)[0]
+            #debug_dump_video_first_frame(m['video'], f'temp/dbg_{base_file}.png')
         else:
             if 'point_cloud' in m.keys():
                 is_pc[i] = 1
-            messages = [{
+            message = [{
                 'role': 'user',
                 'content': [
                     {'type': 'text', 'text': m['description']}
                 ]
             }]        
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        image_input, video_input = process_vision_info(messages)
+        text = processor.apply_chat_template(message, tokenize=False, add_generation_prompt=True)
         if is_pc[i]:
             points_inputs = ''.join(n_points * [processor.tokenizer.pad_token])
             text = points_inputs + text
@@ -52,34 +52,49 @@ def to_vllm_requests(batch, processor, n_points=256):
                 "is_pc": 1 if is_pc[i] else 0,
                 "is_img": 0 if is_pc[i] else 1,
         })
-
-        reward_meta.append({
+        #mesh_p = '/home/jovyan/users/zhemchuzhnikov/tarasov/data/deepcad_fusion_train/00649755.stl'
+        reward_meta.append({  
             "mesh": m.get("mesh"),
             "mesh_path": m.get("mesh_path"),
             "idx": m.get("idx"),
         })
 
         texts.append(text)
-        video_inputs.append(video_input)
-        image_inputs.append(image_input)
-
-
+        messages.append(message)
+    assert len(messages) == len(texts) == len(batch)
+    image_inputs, video_inputs = process_vision_info(messages)
     inputs = processor(
-        text=texts,
+        text=texts.copy(),
         images=image_inputs,
         videos=video_inputs,
         padding=True,
         return_tensors="pt")
+
+    IMAGE_PATH = '/workspace-SR008.nfs2/users/barannikov/async_rlhf/temp/dbg_00649755.png'
+    video = [Image.open(IMAGE_PATH)]
+
+    #print(f"texts {texts}")
+    #print(f"inputs {inputs}")
+    requests = []
+    for i, text in enumerate(texts):
+        mm = {}
+        if image_inputs is not None and image_inputs[i] is not None:
+            mm["image"] = [image_inputs[i]]
+        if video_inputs is not None and video_inputs[i] is not None:
+            first_frame = video_inputs[i][0]
+            first_frame.save(f"temp/video_{i}_frame0.png")
+            mm["video"] = [video_inputs[i]]
+        requests.append({
+            "prompt": text,
+            "multi_modal_data": mm
+        })
+
+    return requests, inputs, reward_meta, is_pc, is_img, point_clouds
     
-    requests = [{"prompt": entry.tolist(), "multi_modal_data": {"image" : image_inputs[i], "video": video_inputs[i], "point_cloud": point_clouds[i]}} 
-                for i, entry in enumerate(inputs['input_ids'])]
-
-    return requests, inputs, reward_meta, is_pc, is_img
-    
 
 
 
-def format_trainer_input(inputs, point_cloud_mm, is_pc, is_img, device, num_generations, n_points):
+def format_trainer_input(inputs, point_cloud_mm, is_pc, is_img, device, num_generations, n_points=256):
     # inputs returns input_ids, attention_mask, pixel_values_videos, video_grid_thw
 
     inputs['point_clouds'] = torch.stack([torch.tensor(m['points']) if is_pc[i]
@@ -87,26 +102,41 @@ def format_trainer_input(inputs, point_cloud_mm, is_pc, is_img, device, num_gene
     inputs['is_pc'] = torch.tensor(is_pc, dtype=torch.bool)
     inputs['is_img'] = torch.tensor(is_img, dtype=torch.bool)
 
-    inputs = {k: v.to(device).repeat_interleave(num_generations,  dim=0) for k, v in inputs.items()}
+
+    if 'pixel_values_videos' in inputs.keys():
+        pixel_values_videos = inputs['pixel_values_videos'].new_zeros(
+            (len(is_pc), torch.prod(inputs['video_grid_thw'][0]),
+             inputs['pixel_values_videos'].shape[1]))
+        pixel_values_videos[inputs['is_img']] = torch.stack(torch.chunk(inputs['pixel_values_videos'],
+                                                                        chunks=sum(inputs['is_img'])))
+        inputs['pixel_values_videos'] = pixel_values_videos
+
+        video_grid_thw = inputs['video_grid_thw'].new_zeros((len(is_pc), 3))
+        video_grid_thw[inputs['is_img']] = inputs['video_grid_thw']
+        inputs['video_grid_thw'] = video_grid_thw
+
+    inputs = {k: v.clone().detach().to(device).repeat_interleave(num_generations,  dim=0) for k, v in inputs.items()}
     return inputs
 
 
 
-def get_top_samples(rewards, input_ids, attention_mask, completion_mask, point_clouds, local_vllm_responses, is_pc, is_img, pixel_values_videos, video_grid_thw, num_generations, device, top_k=None, ):
+def get_top_samples(rewards, input_ids, attention_mask, completion_mask, point_clouds, local_vllm_responses, is_pc, is_img, pixel_values_videos, video_grid_thw, num_generations, device, top_k=None, accelerator=None):
     batch_size = len(input_ids)
     N = rewards.numel() // num_generations
-    rewards = rewards.view(batch_size, num_generations)
-    mean_rewards = rewards.mean(dim=1).repeat_interleave(num_generations)
+    rewards = rewards.view(N, num_generations)
+    mean_rewards = rewards.mean(dim=1, keepdim=True)
     if top_k is None:
         top_k = num_generations
         
-    abs_adv = torch.abs(rewards - mean_rewards.view(batch_size, num_generations))
+    abs_adv = torch.abs(rewards - mean_rewards)
+    abs_adv = (rewards - mean_rewards)
+    
     _, top_indices = torch.topk(abs_adv, top_k, dim=1)
-    row_indices = torch.arange(batch_size).unsqueeze(1).expand(-1, top_k).to(device)
+    row_indices = torch.arange(N).unsqueeze(1).expand(-1, top_k).to(device)
     flattened_indices = (row_indices * num_generations + top_indices)
     flat = flattened_indices.reshape(-1)
 
-    advantages = (rewards.view(-1) - mean_rewards)[flattened_indices].reshape(batch_size * top_k,
+    advantages = (rewards - mean_rewards).view(-1)[flattened_indices].reshape(N * top_k,
                                                                                   -1)
     inputs = {
         "input_ids": input_ids[flat],

@@ -163,3 +163,6 @@ results/
 wandb/
 logs/
 outputs/
+*.png
+tmp/
+.vscode/

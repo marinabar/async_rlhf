@@ -120,3 +120,4 @@ class PCProcessor(Qwen2VLMultiModalProcessor):
         return super()._validate_mm_placeholders(
             mm_placeholders=mm_placeholders, mm_item_counts=filtered_counts, allow_missing=True
         )
+

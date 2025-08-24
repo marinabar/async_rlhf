@@ -31,6 +31,16 @@ def transform_gt_mesh(mesh):
     return mesh
 
 
+def transform_real_mesh(mesh):
+    if mesh is None:
+        return None
+    if mesh.bounds is None:
+        return mesh
+    mesh.apply_translation(-(mesh.bounds[0] + mesh.bounds[1]) / 2.0)  # shift to center
+    mesh.apply_scale(2.0 / max(mesh.extents))  # Normalize to [-1, 1]
+    return mesh
+
+
 def mesh_to_point_cloud(mesh, n_points=256, n_pre_points=8192):
     vertices, _ = trimesh.sample.sample_surface(mesh, n_pre_points)
     _, ids = sample_farthest_points(torch.tensor(vertices).unsqueeze(0), K=n_points)
@@ -125,7 +135,7 @@ class RealDatasetMM(Dataset):
         # try:
         mesh_path = os.path.join(self.path, self.annotations[idx]['mesh_path'])
         mesh = trimesh.load_mesh(mesh_path)
-        mesh = transform_gt_mesh(mesh)
+        mesh = transform_real_mesh(mesh)
 
         if self.mode == 'pc':
             input_item = self.get_point_cloud(mesh)
@@ -150,8 +160,8 @@ class RealDatasetMM(Dataset):
 
     def get_img(self, mesh):
         # remove because transforms already in normalization
-        #mesh.apply_transform(trimesh.transformations.scale_matrix(1 / 2))
-        #mesh.apply_transform(trimesh.transformations.translation_matrix([0.5, 0.5, 0.5]))
+        mesh.apply_transform(trimesh.transformations.scale_matrix(1 / 2))
+        mesh.apply_transform(trimesh.transformations.translation_matrix([0.5, 0.5, 0.5]))
 
         vertices = np.asarray(mesh.vertices)
         faces = np.asarray(mesh.faces)
@@ -194,159 +204,3 @@ class RealDatasetMM(Dataset):
         if self.noise_scale_pc is not None and np.random.rand() < 0.5:
             mesh.vertices += np.random.normal(loc=0, scale=self.noise_scale_pc, size=mesh.vertices.shape)
         return mesh
-
-
-class Text2CADDataset(Dataset):
-    def __init__(self, path, file_name, idx_offset=0, n_samples=None):
-        super().__init__()
-        self.path = path
-        self.n_samples = n_samples
-        self.idx_offset = idx_offset
-        with open(os.path.join(path, file_name), 'rb') as f:
-            self.annotations = pickle.load(f)
-
-    def __len__(self):
-        return self.n_samples if self.n_samples is not None else len(self.annotations)
-
-    def __getitem__(self, index):
-        item = self.annotations[index]
-
-        mesh_path = os.path.join(self.path, item['uid'] + '.stl')
-        mesh = trimesh.load_mesh(mesh_path)
-        mesh = transform_gt_mesh(mesh)
-
-        input_item = {
-            'description': item['description'],
-            'file_name': item['uid'],
-            'mesh': mesh,
-            'mesh_path': mesh_path,
-            'idx': index + self.idx_offset,
-        }
-
-        return input_item
-
-
-class IndexBuffer:
-    def __init__(self, max_size=200):
-        self.buffer = deque()
-        self.max_size = max_size
-
-    def add(self, index):
-        """Add a single index to the buffer."""
-        self.buffer.append(index)
-        self._enforce_max_size()
-
-    def add_many(self, indices):
-        """Add multiple indices to the buffer."""
-        self.buffer.extend(indices)
-        self._enforce_max_size()
-
-    def sample(self, n):
-        """Randomly sample n indices from the buffer."""
-        if n > len(self.buffer):
-            raise ValueError("Not enough elements in the buffer to sample.")
-        return random.sample(self.buffer, n)
-
-    def _enforce_max_size(self):
-        """Ensure buffer doesn't exceed max size."""
-        if self.max_size is not None:
-            while len(self.buffer) > self.max_size:
-                self.buffer.popleft()
-
-    def __len__(self):
-        return len(self.buffer)
-
-    def __repr__(self):
-        return f"IndexBuffer({list(self.buffer)})"
-
-
-class CADRecodeDataset(Dataset):
-    def __init__(self, path, file_name, n_points=256, mode='pc',
-                 img_size=128, noise_scale_pc=None, size=None, shuffle_entries_seed=None):
-        super().__init__()
-        self.n_points = n_points
-        self.path = path
-        self.img_size = img_size
-        self.noise_scale_pc = noise_scale_pc
-        if mode != 'swap':
-            self.mode = mode
-            self.next_mode = mode
-        else:
-            self.mode = "pc"
-            self.next_mode = "img"
-        self.size = size
-        self.fronts = [[ 1,  1,  1], [-1, -1, -1],
-                [-1,  1, -1], [ 1, -1,  1]]
-
-        with open(os.path.join(path, file_name), 'rb') as f:
-            self.annotations = pickle.load(f)
-        if self.size is None:
-            self.size = len(self.annotations)
-        else:
-            if shuffle_entries_seed:
-                print("Shuffling dataset entries")
-                rnd = random.Random(shuffle_entries_seed)
-                rnd.shuffle(self.annotations)
-
-    def swap(self):
-        self.mode, self.next_mode = self.next_mode, self.mode
-
-    def __len__(self):
-        return min(len(self.annotations), self.size)
-
-    def __getitem__(self, idx):
-        # try:
-        mesh_path = os.path.join(self.path, self.annotations[idx]['mesh_path'])
-        mesh = trimesh.load_mesh(mesh_path, process=False)
-
-        if self.mode == 'pc':
-            raise NotImplementedError
-            #input_item = self.get_point_cloud(mesh)
-        elif self.mode == 'img':
-            input_item = self.get_img(mesh)
-        else:
-            raise ValueError(f"Invalid mode: {self.mode}")
-
-        input_item['mesh_path'] = mesh_path
-        input_item['mesh'] = mesh
-        input_item['idx'] = idx
-
-        return input_item
-
-    # except:
-    #     return self[(idx + 1) % len(self)]
-
-    def get_img(self, mesh):
-        try:
-            if mesh.vertices.size == 0 or max(mesh.extents) == 0:
-                return None
-            # mesh.apply_translation(-(mesh.bounds[0] + mesh.bounds[1]) / 2)
-            mesh.apply_scale(1.0 / 200)
-            mesh.apply_transform(trimesh.transformations.translation_matrix([0.5,0.5,0.5]))
-
-            o3d_mesh = open3d.geometry.TriangleMesh(
-                vertices=open3d.utility.Vector3dVector(mesh.vertices),
-                triangles=open3d.utility.Vector3iVector(mesh.faces))
-            o3d_mesh.paint_uniform_color(np.array([255,255,136]) / 255.)
-            o3d_mesh.compute_vertex_normals()
-        except Exception:
-            return None
-
-        # render 4 views → 2×2 grid
-        imgs = []
-        for front in self.fronts:
-            try:
-                im = render_mesh(o3d_mesh, front=front, img_size=self.img_size)
-            except Exception as e:
-                print(f"rendering failed, {e}: {stl_path}")
-                im = Image.new("RGB", (self.img_size, self.img_size), "black")
-            imgs.append(ImageOps.expand(im, border=3, fill="black"))
-
-        top = np.hstack((np.array(imgs[0]), np.array(imgs[1])))
-        bot = np.hstack((np.array(imgs[2]), np.array(imgs[3])))
-        stitched = Image.fromarray(np.vstack((top, bot)))
-
-        return {
-            "video": [stitched],
-            "description": "Generate cadquery code for this 3-D model.",
-        }
