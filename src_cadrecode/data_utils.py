@@ -32,7 +32,6 @@ def _grids_equal(thw):
 
 
 def to_vllm_requests(batch, processor, n_points=256):
-    import re
 
     """
     Turn a batch of STLImageToCode items into vLLM request dicts.
@@ -40,9 +39,6 @@ def to_vllm_requests(batch, processor, n_points=256):
     reward_meta = []
     texts = []
     messages = []
-    images = []
-    videos = []
-    requests = []
     #one_img_path = "/workspace-SR008.nfs2/users/barannikov/async_rlhf/tmp/dbg_vid_2.png"
 
 
@@ -65,24 +61,16 @@ def to_vllm_requests(batch, processor, n_points=256):
         reward_meta.append({
             "mesh_path": m.get("mesh_path"),
         })
-        image_inputs, video_inputs = process_vision_info(msgs)
-        images.append(image_inputs)
-        videos.append(video_inputs)
 
-        mm_data = {}
 
-        if image_inputs is not None:
-            mm_data['image'] = image_inputs
-
-        llm_inputs = {
-            'prompt': prompt,
-            'multi_modal_data': mm_data,
-        }
-        requests.append(llm_inputs)
-
-    _assert_image_geometry(images, multiple=VISION_PATCH_MULTIPLE)
-    inputs = processor(text=texts, images=images,
-                       padding=True, return_tensors="pt")
+    image_inputs, video_inputs = process_vision_info(messages)
+    _assert_image_geometry(image_inputs, multiple=VISION_PATCH_MULTIPLE)
+    inputs = processor(
+        text=texts.copy(),
+        images=image_inputs,
+        videos=video_inputs,
+        padding=True,
+        return_tensors="pt")
 
 
     thw = inputs.get("image_grid_thw", None)
@@ -90,43 +78,73 @@ def to_vllm_requests(batch, processor, n_points=256):
         print(f"[collate] Mixed image grids detected: {thw}")
         raise RuntimeError("Batch contains samples with different image_grid_thw.")
 
+    requests = []
+    for i, text in enumerate(texts):
+        mm = {}
+        if image_inputs is not None and image_inputs[i] is not None:
+            mm["image"] = [image_inputs[i]]
+        requests.append({
+            "prompt": text,
+            "multi_modal_data": mm
+        })
     
-    assert (len(texts) == len(images))
+    assert (len(texts) == len(image_inputs))
 
     return requests, inputs, reward_meta
     
 
 
 
-def format_trainer_input(inputs, device, num_generations):
+def format_trainer_input(model, inputs, device, num_generations):
     # inputs returns input_ids, attention_mask, image key stuff
-    inputs = {k: v.clone().detach().to(device).repeat_interleave(num_generations,  dim=0) for k, v in inputs.items()}
-    return inputs
+    trainer_inputs = {k: v.clone().detach().to(device) for k, v in inputs.items()}
+    # repeat the the answers
+    _, expanded = model._expand_inputs_for_generation(
+        expand_size=num_generations,
+        input_ids=inputs["input_ids"],
+        pixel_values=inputs.get("pixel_values"),
+        image_grid_thw=inputs.get("image_grid_thw"),
+    )
+    trainer_inputs["pixel_values"] = expanded.get("pixel_values").to(model.device)
+    trainer_inputs["image_grid_thw"] = expanded.get("image_grid_thw").to(model.device)
+    trainer_inputs["input_ids"] = inputs["input_ids"].repeat_interleave(num_generations, dim=0).to(model.device)
+    trainer_inputs["attention_mask"] = inputs["attention_mask"].repeat_interleave(num_generations, dim=0).to(model.device)
+
+    return trainer_inputs
 
 
 
-def get_top_samples(rewards, input_ids, attention_mask, completion_mask, pixel_values, image_grid_thw, local_vllm_responses, num_generations, device, top_k=None):
-    batch_size = len(input_ids)
+def get_top_samples(rewards, input_ids, attention_mask, completion_mask, pixel_values, image_grid_thw, local_vllm_responses, num_generations, device, top_samples=None):
+
     N = rewards.numel() // num_generations
-    rewards = rewards.view(N, num_generations)
     mean_rewards = rewards.mean(dim=1, keepdim=True)
-    if top_k is None:
-        top_k = num_generations
-        
     abs_adv = torch.abs(rewards - mean_rewards)
-    _, top_indices = torch.topk(abs_adv, top_k, dim=1)
-    row_indices = torch.arange(N).unsqueeze(1).expand(-1, top_k).to(device)
+    _, top_indices = torch.topk(abs_adv, top_samples, dim=1)
+    row_indices = torch.arange(N).unsqueeze(1).expand(-1, top_samples).to(device)
     flattened_indices = (row_indices * num_generations + top_indices)
     flat = flattened_indices.reshape(-1)
+    advantages = (rewards - mean_rewards).view(-1)[flattened_indices].reshape(N * top_samples,-1)
+    
+    input_ids = input_ids[flat]
+    attention_mask = attention_mask[flat]
+    completion_mask= completion_mask[flat]
+    if pixel_values is not None:
+        B = N * num_generations
+        P = pixel_values.size(0) // B
+        D = pixel_values.size(1)
 
-    advantages = (rewards - mean_rewards).view(-1)[flattened_indices].reshape(N * top_k,
-                                                                                  -1)
+        pixel_values = pixel_values.view(B, P, D)[flat].reshape(-1, D)
+    if image_grid_thw is not None:
+        image_grid_thw = image_grid_thw[flat]
+
+
+
     inputs = {
-        "input_ids": input_ids[flat],
-        "attention_mask": attention_mask[flat],
-        "completion_mask": completion_mask[flat],
-        "pixel_values": pixel_values[flat],
-        "image_grid_thw": image_grid_thw[flat],
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "completion_mask": completion_mask,
+        "pixel_values": pixel_values,
+        "image_grid_thw": image_grid_thw,
     }
     
 

@@ -1,14 +1,5 @@
-import multiprocessing
-import os
 from dataclasses import dataclass, field
-
-import torch
-from accelerate import PartialState
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    AutoProcessor
-)
+import os
 
 """
 from transformers import AutoImageProcessor, AutoProcessor, Qwen2VLImageProcessor
@@ -29,17 +20,6 @@ def _ap_force_slow(path, *args, **kwargs):
     kwargs.setdefault("use_fast", False)
     return _orig_ap(path, *args, **kwargs)
 AutoProcessor.from_pretrained = _ap_force_slow"""
-
-from trl import ModelConfig
-from trl.trainer.utils import get_peft_config
-
-from src.grpo_trainer import GRPOVLLMConfig, GRPOVLLMTrainer
-from src.utils import TRLParser
-from cadrille_plugin.cadrille import Cadrille
-from cad_dataset import RealDatasetMM
-import numpy as np
-
-os.environ["NCCL_CUMEM_ENABLE"] = "0"
 SEED = 16
 
 @dataclass
@@ -57,6 +37,28 @@ class ScriptArguments:
 
 
 if __name__ == "__main__":
+    from utils_async_rewards import init_pool
+    init_pool(8)
+    import multiprocessing
+
+    import torch
+    from accelerate import PartialState
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        AutoProcessor
+    )
+
+    from trl import ModelConfig
+    from trl.trainer.utils import get_peft_config
+
+    from src.grpo_trainer import GRPOVLLMConfig, GRPOVLLMTrainer
+    from src.utils import TRLParser
+    from cadrille_plugin.cadrille import Cadrille
+    from cad_dataset import RealDatasetMM
+    import numpy as np
+
+    os.environ["NCCL_CUMEM_ENABLE"] = "0"
 
     parser = TRLParser((ScriptArguments, GRPOVLLMConfig, ModelConfig))
     args, config, model_config = parser.parse_args_and_config()

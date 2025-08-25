@@ -11,11 +11,11 @@ from typing import List, Optional
 import torch
 import vllm
 from vllm.distributed.parallel_state import (
-    GroupCoordinator,
-    get_world_group,
-    init_model_parallel_group,
-)
+    GroupCoordinator)
 from vllm.executor.uniproc_executor import UniProcExecutor
+
+#import vllm.distributed.parallel_state as ps
+
 
 
 def custom_initialize_model_parallel(
@@ -46,42 +46,52 @@ def custom_initialize_model_parallel(
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
     world_size: int = torch.distributed.get_world_size()
-    world_size: int = 1  # SingleGPULLM logic: only use a single GPU
-    backend = backend or torch.distributed.get_backend(get_world_group().device_group)
+    world_size: int = 1  # SingleGPULLM logic: only use a single GPUbackend = backend or torch.distributed.get_backend(
+    backend = backend or torch.distributed.get_backend(
+        ps.get_world_group().device_group)
 
-    if world_size != tensor_model_parallel_size * pipeline_model_parallel_size:
+    if (world_size
+            != tensor_model_parallel_size * pipeline_model_parallel_size):
         raise RuntimeError(
             f"world_size ({world_size}) is not equal to "
             f"tensor_model_parallel_size ({tensor_model_parallel_size}) x "
-            f"pipeline_model_parallel_size ({pipeline_model_parallel_size})"
-        )
+            f"pipeline_model_parallel_size ({pipeline_model_parallel_size})")
 
     # Build the tensor model-parallel groups.
-    num_tensor_model_parallel_groups: int = world_size // tensor_model_parallel_size
-    # global _TP
-    assert vllm.distributed.parallel_state._TP is None, "tensor model parallel group is already initialized"
+    num_tensor_model_parallel_groups: int = (world_size //
+                                             tensor_model_parallel_size)
+    
+    assert getattr(ps, "_TP", None) is None, ("tensor model parallel group is already initialized")
     group_ranks = []
     for i in range(num_tensor_model_parallel_groups):
-        ranks = list(range(i * tensor_model_parallel_size, (i + 1) * tensor_model_parallel_size))
+        ranks = list(
+            range(i * tensor_model_parallel_size,
+                  (i + 1) * tensor_model_parallel_size))
         group_ranks.append(ranks)
 
     # message queue broadcaster is only used in tensor model parallel group
-    vllm.distributed.parallel_state._TP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, use_message_queue_broadcaster=True
-    )
+    ps._TP = ps.init_model_parallel_group(group_ranks,
+                                    ps.get_world_group().local_rank,
+                                    backend,
+                                    use_message_queue_broadcaster=True,
+                                    group_name="tp")
 
     # Build the pipeline model-parallel groups.
-    num_pipeline_model_parallel_groups: int = world_size // pipeline_model_parallel_size
-    # global _PP
-    assert vllm.distributed.parallel_state._PP is None, "pipeline model parallel group is already initialized"
+    num_pipeline_model_parallel_groups: int = (world_size //
+                                               pipeline_model_parallel_size)
+    
+    assert getattr(ps, "_PP", None), (
+        "pipeline model parallel group is already initialized")
     group_ranks = []
     for i in range(num_pipeline_model_parallel_groups):
         ranks = list(range(i, world_size, num_pipeline_model_parallel_groups))
         group_ranks.append(ranks)
     # pipeline parallel does not need custom allreduce
-    vllm.distributed.parallel_state._PP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, use_custom_allreduce=False
-    )
+    ps._PP = ps.init_model_parallel_group(group_ranks,
+                                    ps.get_world_group().local_rank,
+                                    backend,
+                                    use_custom_allreduce=False,
+                                    group_name="pp")
 
 
 def init_world_group(ranks: List[int], local_rank: int, backend: str) -> GroupCoordinator:
@@ -126,8 +136,8 @@ def _init_executor(self) -> None:
 
 # monkey patch the function
 def patch_uniproc_executor_for_device():
-    vllm.distributed.parallel_state.init_world_group = init_world_group
-    vllm.distributed.parallel_state.initialize_model_parallel = custom_initialize_model_parallel
+    #ps.init_world_group = init_world_group
+    #ps.initialize_model_parallel = custom_initialize_model_parallel
     UniProcExecutor._init_executor = _init_executor
 
 

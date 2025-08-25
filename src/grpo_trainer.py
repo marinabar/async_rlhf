@@ -48,6 +48,20 @@ processor.image_processor.size.update({
     "longest_edge": 12845056,
 })
 
+
+os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
+os.environ["NCCL_DEBUG"] = "INFO"
+
+import signal, traceback, sys
+def _on_term(sig, frame):
+    print("\n[SIGTERM] received", flush=True)
+    traceback.print_stack(frame)
+    sys.stdout.flush(); sys.stderr.flush()
+signal.signal(signal.SIGTERM, _on_term)
+
+
+
+
 def patch_processor(processor=processor):
     from types import MethodType
     from transformers.models.qwen2_vl import Qwen2VLImageProcessor, Qwen2VLProcessor
@@ -84,7 +98,6 @@ from src.vllm_utils import patch_uniproc_executor_for_device
 from src.online_dpo_trainer import OnlineDPOConfig
 from src.tensor_utils import to_vllm_requests, format_trainer_input, compute_log_probs, create_completion_mask, get_top_samples, selective_log_softmax
 from src.rewards import get_reward_function
-from utils_async_rewards import init_pool
 
 
 def dumy_reward_fn(completions, answers = None) -> list[float]:
@@ -212,11 +225,6 @@ class GRPOVLLMTrainer(RLOOTrainer):
         accelerator = Accelerator(gradient_accumulation_steps=args.gradient_accumulation_steps, mixed_precision=None, kwargs_handlers=[ddp_kwargs])
         self.accelerator = accelerator
         args.world_size = accelerator.num_processes
-
-
-
-
-
         args.local_batch_size = (
             args.per_device_train_batch_size * args.gradient_accumulation_steps * args.num_mini_batches
         )
@@ -239,7 +247,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         self.local_seed = args.seed + accelerator.process_index * 100003  # Prime
 
         args.num_generations = config.num_generations
-        self.processing_class = tokenizer 
+        self.processing_class = tokenizer
         print("tokenizer length:", len(tokenizer))
         self.local_dataloader_batch_size = args.local_batch_size
 
@@ -288,8 +296,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         self.dataloader = DataLoader(
             self.train_dataset,
             batch_size=self.local_dataloader_batch_size,
-            num_workers = 20,
-            pin_memory=True,
+            num_workers = 0,
             shuffle=True,
             drop_last=True,
             collate_fn=lambda b: b,
@@ -354,8 +361,6 @@ class GRPOVLLMTrainer(RLOOTrainer):
             else:
                 self.state.save_steps = args.save_steps
 
-        init_pool(8)
-
         DUMMY_PAD_TOKEN = processor.tokenizer.pad_token_id
         if accelerator.is_main_process:
             if args.fp16:
@@ -373,9 +378,6 @@ class GRPOVLLMTrainer(RLOOTrainer):
             ready = threading.Event()
             bad_words_ids = [[i] for i in range(len(tokenizer), model.module.get_input_embeddings().weight.size(0))]
             bad_words_ids.append([model.module.config.video_token_id])
-
-
-            ######  patch processor ################
             ###### ################ ################
 
             print("Image processor : ", processor.image_processor)
@@ -396,7 +398,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
                     args.temperature,
                     args.response_length,
                     ready,
-                    bad_words_ids
+                    bad_words_ids,
                 ),
             )
             thread.start()
@@ -568,9 +570,11 @@ class GRPOVLLMTrainer(RLOOTrainer):
                     }
                     self.log(logs)
                 self.state.global_step += 1
+                print(f"self.global step {self.state.global_step}")
                 self.control = self.callback_handler.on_step_end(args, self.state, self.control)
 
                 if self.control.should_save:
+                    accelerator.print(f"[save] global_step={self.state.global_step}, episode={self.state.episode}")
                     self._save_checkpoint(model, trial=None, metrics=None)
                     self.control = self.callback_handler.on_save(self.args, self.state, self.control)
 

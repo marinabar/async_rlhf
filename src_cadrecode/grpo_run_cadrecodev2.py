@@ -2,16 +2,6 @@ import multiprocessing
 import os
 from dataclasses import dataclass, field
 
-
-import numpy as np
-from pathlib import Path
-#import sys
-#sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-# --- force slow image processor everywhere, before vllm imports ---
-import transformers
-from transformers import AutoImageProcessor, AutoProcessor, Qwen2VLImageProcessor
-
 """"
 # 1) Force AutoImageProcessor to use slow
 _orig_aip = AutoImageProcessor.from_pretrained
@@ -30,25 +20,6 @@ def _ap_force_slow(path, *args, **kwargs):
     kwargs.setdefault("use_fast", False)
     return _orig_ap(path, *args, **kwargs)
 AutoProcessor.from_pretrained = _ap_force_slow"""
-
-
-
-import torch
-from torch.utils.data import ConcatDataset
-from accelerate import PartialState
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    AutoProcessor,
-    Qwen2VLForConditionalGeneration
-)
-from trl import ModelConfig
-from trl.trainer.utils import get_peft_config
-
-from utils_async_rewards import init_pool
-from src_cadrecode.grpo_trainer_cad_recodev2 import GRPOVLLMConfig, GRPOVLLMTrainer
-from src_cadrecode.stl_image_to_code_dataset import STLImageToCode
-from src.utils import TRLParser
 
 os.environ["NCCL_CUMEM_ENABLE"] = "0"
 SEED = 16
@@ -87,7 +58,31 @@ class ScriptArguments:
 
 
 if __name__ == "__main__":
+    from utils_async_rewards import init_pool
+    init_pool(8)
+    import multiprocessing
+
     global VISION_PATCH_MULTIPLE
+    import torch
+    from torch.utils.data import ConcatDataset
+    from accelerate import PartialState
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        AutoProcessor,
+        Qwen2VLForConditionalGeneration
+    )
+    from trl import ModelConfig
+    from trl.trainer.utils import get_peft_config
+
+    from utils_async_rewards import init_pool
+    from src_cadrecode.grpo_trainer_cad_recodev2 import GRPOVLLMConfig, GRPOVLLMTrainer
+    from src_cadrecode.stl_image_to_code_dataset import STLImageToCode
+    from src.utils import TRLParser
+
+    import numpy as np
+    os.environ["NCCL_CUMEM_ENABLE"] = "0"
+    from pathlib import Path
     parser = TRLParser((ScriptArguments, GRPOVLLMConfig, ModelConfig))
     args, config, model_config = parser.parse_args_and_config()
     torch.manual_seed(config.seed)
@@ -133,7 +128,7 @@ if __name__ == "__main__":
     # Dataset
     ################
 
-    train_full = STLImageToCode(STLS_ROOT, TRAIN_SPLIT, img_size=IMAGE_SIZE)
+    val_full = STLImageToCode(STLS_ROOT, VAL_SPLIT, img_size=IMAGE_SIZE)
     #val_ds     = STLImageToCode(STLS_ROOT, VAL_SPLIT,   img_size=IMAGE_SIZE)
 
     """
@@ -142,6 +137,7 @@ if __name__ == "__main__":
     train_deepcad = STLImageToCode(STLS_DP_ROOT, split_file=None, pickle_file='train_small.pkl', img_size=IMAGE_SIZE)
     train_combined = ConcatDataset([train_full, train_deepcad])
     """
+    train_data = val_full
     ################
     # Training
     ################
@@ -156,7 +152,7 @@ if __name__ == "__main__":
         tokenizer=tokenizer,
         processor=processor,
         policy=policy,
-        train_dataset=train_full,
+        train_dataset=train_data,
         eval_dataset=None,
     )
     trainer.train()

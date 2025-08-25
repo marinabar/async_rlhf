@@ -129,7 +129,7 @@ def get_top_samples(rewards, input_ids, attention_mask, completion_mask, point_c
         top_k = num_generations
         
     abs_adv = torch.abs(rewards - mean_rewards)
-    abs_adv = (rewards - mean_rewards)
+    #abs_adv = (rewards - mean_rewards)
     
     _, top_indices = torch.topk(abs_adv, top_k, dim=1)
     row_indices = torch.arange(N).unsqueeze(1).expand(-1, top_k).to(device)
@@ -138,6 +138,8 @@ def get_top_samples(rewards, input_ids, attention_mask, completion_mask, point_c
 
     advantages = (rewards - mean_rewards).view(-1)[flattened_indices].reshape(N * top_k,
                                                                                   -1)
+
+
     inputs = {
         "input_ids": input_ids[flat],
         "attention_mask": attention_mask[flat],
@@ -145,7 +147,7 @@ def get_top_samples(rewards, input_ids, attention_mask, completion_mask, point_c
         "point_clouds": point_clouds[flat],
         "is_pc": is_pc[flat],
         "is_img": is_img[flat],
-        "pixel_values_videos": pixel_values_videos[flat] if pixel_values_videos is not None else None,
+        "pixel_values_videos": pixel_values_videos[flat]  if pixel_values_videos is not None else None,
         "video_grid_thw": video_grid_thw[flat] if video_grid_thw is not None else None,
     }
     

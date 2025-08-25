@@ -3,33 +3,59 @@ import time
 
 os.environ["PYGLET_HEADLESS"] = "True"
 
-from multiprocessing.pool import Pool
-from multiprocessing import TimeoutError, Process
 from multiprocessing import get_context
+import logging
+from multiprocessing.util import log_to_stderr
+import multiprocessing as mp
+logger = log_to_stderr()
+logger.setLevel(logging.INFO)
 import numpy as np
 
 
-class NonDaemonProcess(Process):
-    def _get_daemon(self):
-        return False
-    def _set_daemon(self, value):
-        pass
-    daemon = property(_get_daemon, _set_daemon)
+from multiprocessing.pool import Pool as _Pool
+from multiprocessing.pool import worker as _pool_worker  # the stock worker
 
+FORKSERVER_CTX = get_context("forkserver")
 
-class NonDaemonPool(Pool):
-    def Process(self, *args, **kwargs):
-        proc = super(NonDaemonPool, self).Process(*args, **kwargs)
-        proc.__class__ = NonDaemonProcess
-        return proc
+class NonDaemonPool(_Pool):
+    def __init__(self, *args, context=None, **kwargs):
+        # Always reuse the same forkserver context across reinstantiations.
+        kwargs["context"] = FORKSERVER_CTX
+        super().__init__(*args, **kwargs)
+
+    @staticmethod
+    def _repopulate_pool_static(ctx, Process, processes, pool,
+                                inqueue, outqueue, initializer, initargs,
+                                maxtasksperchild, wrap_exception):
+        # Python 3.12-compatible: create workers via ctx.Process, then force non-daemon.
+        for _ in range(processes - len(pool)):
+            w = ctx.Process(
+                target=_pool_worker,
+                args=(inqueue, outqueue, initializer, initargs,
+                      maxtasksperchild, wrap_exception),
+            )
+            w.name = w.name.replace("Process", "PoolWorker")
+            w.daemon = False          # critical: allow workers to spawn children
+            w.start()
+            pool.append(w)
+
+    # Compatibility shim for Python versions where Pool calls an instance method.
+    def _repopulate_pool(self):
+        return self._repopulate_pool_static(
+            self._ctx, self.Process, self._processes, self._pool,
+            self._inqueue, self._outqueue, self._initializer, self._initargs,
+            self._maxtasksperchild, self._wrap_exception
+        )
+
 
 # process initializer used in case of forkserver
 def init_worker():
     os.environ["OMP_NUM_THREADS"]       = "1"
     os.environ["OPENBLAS_NUM_THREADS"]  = "1"
     os.environ["MKL_NUM_THREADS"]       = "1"
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     
-    import trimesh
+    import trimesh  
     from scipy.spatial import cKDTree
     import cadquery as cq
 
@@ -38,6 +64,8 @@ def init_worker():
     globals()['cKDTree'] = cKDTree
     globals()['cq'] = cq
     globals()['compute_normals_metrics'] = compute_normals_metrics
+
+
 
 """
 # process initiaizer used in case of forking the main process, do not use with CUDA
@@ -190,11 +218,11 @@ def init_pool(max_workers):
     print("Initializing POOL", flush=True)
     global POOL
     if POOL is None:
-        ctx = get_context("spawn")
         POOL = NonDaemonPool(
             processes=max_workers,
             initializer=init_worker,
-            context=ctx,
+            context=FORKSERVER_CTX,
+            maxtasksperchild=100,
         )
         #print("POOL Initialized", flush=True)
     return POOL
@@ -261,6 +289,7 @@ def get_metrics_from_texts(texts, meshes, max_workers= None, normalize="fixed", 
     #print(f"TIME to get metrics for {len(texts)} samples : {wait}")
 
     return results
+
 
 def compute_normals_metrics(gt_mesh, pred_mesh, tol=1, n_points=8192, visualize=False):
     """
