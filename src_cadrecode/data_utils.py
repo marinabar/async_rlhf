@@ -40,11 +40,11 @@ def to_vllm_requests(batch, processor, n_points=256):
     texts = []
     messages = []
     #one_img_path = "/workspace-SR008.nfs2/users/barannikov/async_rlhf/tmp/dbg_vid_2.png"
-
+    
 
     for i, m in enumerate(batch):
         path = f"tmp/dbg_photo_{i}.png"
-        m["image"].save(path)
+        #m["image"].save(path)
         msgs = [{
             "role": "user",
             "content": [
@@ -62,8 +62,9 @@ def to_vllm_requests(batch, processor, n_points=256):
             "mesh_path": m.get("mesh_path"),
         })
 
-
     image_inputs, video_inputs = process_vision_info(messages)
+    if image_inputs:
+        image_inputs = [[im] for im in image_inputs]
     _assert_image_geometry(image_inputs, multiple=VISION_PATCH_MULTIPLE)
     inputs = processor(
         text=texts.copy(),

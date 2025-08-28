@@ -15,8 +15,7 @@ from vllm.distributed.parallel_state import (
     GroupCoordinator)
 from vllm.executor.uniproc_executor import UniProcExecutor
 
-#import vllm.distributed.parallel_state as ps
-
+import vllm.distributed.parallel_state as ps
 
 
 def custom_initialize_model_parallel(
@@ -95,16 +94,33 @@ def custom_initialize_model_parallel(
                                     group_name="pp")
 
 
-def init_world_group(ranks: List[int], local_rank: int, backend: str) -> GroupCoordinator:
+def custom_init_world_group(ranks: list[int], local_rank: int,
+                     backend: str) -> GroupCoordinator:
     return GroupCoordinator(
-        group_ranks=[[0]],  # SingleGPULLM logic: only use a single GPU
+        group_ranks=[[0]],
         local_rank=local_rank,
         torch_distributed_backend=backend,
-        use_pynccl=False,
-        use_custom_allreduce=False,
-        use_tpu_communicator=False,
-        use_hpu_communicator=False,
-        use_xpu_communicator=False,
+        use_device_communicator=False,
+        group_name="world",
+    )
+
+
+
+def custom_init_model_parallel_group(
+    group_ranks: list[list[int]],
+    local_rank: int,
+    backend: str,
+    use_message_queue_broadcaster: bool = False,
+    group_name: Optional[str] = None,
+) -> GroupCoordinator:
+
+    return GroupCoordinator(
+        group_ranks=[[0]],
+        local_rank=local_rank,
+        torch_distributed_backend=backend,
+        use_device_communicator=True,
+        use_message_queue_broadcaster=use_message_queue_broadcaster,
+        group_name=group_name,
     )
 
 
@@ -115,7 +131,7 @@ def _init_executor(self) -> None:
     gpu_index = self.device_config.device.index
     print(f"gpu index {gpu_index} ")
     
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    #os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
 
     self.vllm_config.device_config.device = torch.device(f"cuda:{gpu_index}")
 
@@ -135,6 +151,53 @@ def _init_executor(self) -> None:
     self.collective_rpc("init_worker", args=([init_kwargs],))
     self.collective_rpc("init_device")
     self.collective_rpc("load_model")
+
+
+
+def _v10_init_executor(self) -> None:
+    """Initialize the worker and load the model."""
+    print(f"initializing LLM UniProcess worker")
+    assert self.parallel_config.world_size == 1, "UniProcExecutor only supports single GPU."
+    # choose your GPU
+    gpu_index = "3"
+    print(f"gpu index {gpu_index} ")
+    
+    #os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    self.device_config.device = torch.device(f"cuda:{gpu_index}")
+    self.vllm_config.device_config.device = torch.device(f"cuda:{gpu_index}")
+
+    
+    print(f"self device config : {self.device_config} ")
+    print(f"self vllm config : {self.vllm_config} ")
+
+
+    # single worker (rpc_rank=0)
+    self.driver_worker = WorkerWrapperBase(vllm_config=self.vllm_config, rpc_rank=0)
+
+    # still need a dist url even for rank-0-only init
+    init_url = get_distributed_init_method(get_ip(), get_open_port())
+    print(f"received distributed init method")
+    init_kwargs = dict(
+        vllm_config=self.vllm_config,
+        local_rank=gpu_index,# ← what _create_worker(local_rank=…) used to set
+        rank=0,
+        distributed_init_method=init_url,
+        is_driver_worker=True,
+    )
+    self.collective_rpc("init_worker", args=([init_kwargs],))
+    print(f"VLLM initialized worker")
+    self.collective_rpc("init_device")
+    print(f"VLLM initialized device")
+    self.collective_rpc("load_model")
+    print(f"VLLM loaded model")
+
+
+
+def v10_patch_uniproc_executor_for_device():
+    ps.init_world_group = custom_init_world_group
+    ps.custom_init_model_parallel_group = custom_init_model_parallel_group
+    UniProcExecutor._init_executor = _v10_init_executor
+
 
 
 # monkey patch the function
