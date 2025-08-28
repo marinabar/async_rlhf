@@ -1,27 +1,59 @@
-import os
-import time
-
-os.environ["PYGLET_HEADLESS"] = "True"
-
-from multiprocessing import get_context
 import logging
+import os, sys
 from multiprocessing.util import log_to_stderr
 import multiprocessing as mp
-logger = log_to_stderr()
-logger.setLevel(logging.INFO)
-import numpy as np
-
+from multiprocessing import forkserver
+import time
 
 from multiprocessing.pool import Pool as _Pool
 from multiprocessing.pool import worker as _pool_worker  # the stock worker
+import faulthandler
+from torch.distributed.elastic.multiprocessing.errors import record
 
-FORKSERVER_CTX = get_context("forkserver")
+faulthandler.enable(all_threads=True)
+
+_INIT_DONE = False
+def _init_once():
+    global _INIT_DONE, trimesh, cKDTree, cq, np
+    if _INIT_DONE:
+        return
+    # Fast now: modules already in sys.modules via forkserver preload
+    import trimesh
+    from scipy.spatial import cKDTree
+    import cadquery as cq
+    import numpy as np
+    globals().update(trimesh=trimesh, cKDTree=cKDTree, cq=cq, np=np)
+    _INIT_DONE = True
+
+
+def _nd_init(user_init, user_args):
+    """Runs inside each worker. Ensure the worker is non-daemonic, then
+    delegate to the user's initializer if provided."""
+    proc = mp.current_process()
+    # Clear both the public flag and the internal config used by start() checks
+    try:
+        proc.daemon = False
+    except Exception:
+        pass
+    try:
+        proc._config["daemon"] = False
+    except Exception:
+        pass
+    if user_init:
+        user_init(*user_args)
+
+
 
 class NonDaemonPool(_Pool):
-    def __init__(self, *args, context=None, **kwargs):
-        # Always reuse the same forkserver context across reinstantiations.
-        kwargs["context"] = FORKSERVER_CTX
-        super().__init__(*args, **kwargs)
+    def __init__(self, processes=None, initializer=None, initargs=(),
+                 maxtasksperchild=None, context=None):
+        super().__init__(
+            processes=processes,
+            initializer=_nd_init,                 # top-level, picklable
+            initargs=(initializer, initargs),     # forward user's init
+            maxtasksperchild=maxtasksperchild,
+            context=context,
+        )
 
     @staticmethod
     def _repopulate_pool_static(ctx, Process, processes, pool,
@@ -57,6 +89,7 @@ def init_worker():
     
     import trimesh  
     from scipy.spatial import cKDTree
+    import numpy as np
     import cadquery as cq
 
     # make them available to your metric code
@@ -64,6 +97,8 @@ def init_worker():
     globals()['cKDTree'] = cKDTree
     globals()['cq'] = cq
     globals()['compute_normals_metrics'] = compute_normals_metrics
+    globals()['np'] = np
+
 
 
 
@@ -157,14 +192,14 @@ def code_to_mesh_and_brep_less_safe(code_str, var_name):
 
 
 def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var_name="r"):
-
+    import time
     gt_file = os.path.abspath(gt_file)
     base_file = os.path.basename(gt_file).rsplit('.stl', 1)[0]
 
 
     #print(f"computing metrics for file: {gt_file}", flush=True)
     
-    #t_cad = time.perf_counter()
+    t_cad = time.perf_counter()
     try:
         # execute cadquery code
         pred_mesh = code_to_mesh_and_brep_less_safe(text, var_name=var_name)
@@ -175,7 +210,7 @@ def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var
     if pred_mesh is None:
         #print("Skipping metrics: invalid prediction", flush=True)
         return dict(file_name=base_file, cd=None, iou=None, auc=None)
-    #t_met = time.perf_counter()
+    t_met = time.perf_counter()
     cd, iou, auc = None, None, None
     try: 
         gt_mesh = trimesh.load_mesh(gt_file)
@@ -193,12 +228,12 @@ def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var
 
         #auc, _, _ = compute_normals_metrics(gt_mesh, pred_mesh, n_points=n_points, tol=2)
 
+        #print(f"[TIME] metric computation without cadquery: {time.perf_counter()-t_cad:.3f}s on worker pid={os.getpid()}")
     except Exception as e:
         print(f"error for {base_file}: {e}", flush=True)
         pass
 
-    #print(f"[TIME] metric computation without cadquery: {time.perf_counter()-t_cad:.3f}s on worker pid={os.getpid()}")
-    """"
+    
     finally:
         try:
             if gt_mesh is not None:
@@ -206,7 +241,7 @@ def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var
             if pred_mesh is not None:
                 del pred_mesh
         except:
-            pass"""
+            pass
     return dict(file_name=base_file, cd=cd, iou=iou, auc=auc)
 
 
@@ -214,17 +249,23 @@ def get_metrics_from_single_text(text, gt_file, n_points, normalize="fixed", var
 
 POOL = None
 
+FORKSERVER_CTX = None
+
+
 def init_pool(max_workers):
     print("Initializing POOL", flush=True)
+    t0 = time.perf_counter()
     global POOL
+
+    ctx = mp.get_context("spawn") 
     if POOL is None:
         POOL = NonDaemonPool(
             processes=max_workers,
             initializer=init_worker,
-            context=FORKSERVER_CTX,
-            maxtasksperchild=100,
+            context=ctx,
+            maxtasksperchild=None,
         )
-        #print("POOL Initialized", flush=True)
+    print(f"TIME POOL initialized in {time.perf_counter() - t0:.3f} s", flush=True)
     return POOL
 
 def close_pool():
@@ -235,36 +276,42 @@ def close_pool():
         POOL = None
 
 
-def timed_process_text(arg, timeout=60):
-    """
-    Supervisor function that *workers* will call.
-    Spawns one child Process for real work, kills it on timeout.
-    """
-    ctx = get_context("fork")
-    parent, child = ctx.Pipe(duplex=False)
 
+
+def timed_process_text(arg, timeout=60): 
+    """ Supervisor function that *workers* will call. Spawns one child Process for real work, kills it on timeout. """
+    ctx = mp.get_context("spawn") 
+    parent, child = ctx.Pipe(False)
     p = ctx.Process(target=_run_child, args=(child, arg))
-    p.start()
-    p.join(timeout)
 
-    if p.is_alive():
-        p.terminate()
-        p.join()
-        parent.close()
+    t_start = time.perf_counter()
+    p.start(); child.close()
+
+    if parent.poll(timeout):
+        res = parent.recv()
+        t0 = time.perf_counter(); p.join(); dt = time.perf_counter() - t0
+        t_total = time.perf_counter() - t_start
+        print("join_wait", dt, "total_time", t_total)
+        return res
+    else:
+        p.terminate(); p.join()
+        t_total = time.perf_counter() - t_start
+        print("timeout_total_time", t_total)
         return "__TIMEOUT__"
 
-    result = parent.recv() if parent.poll() else "__CRASH__"
-    parent.close()
-    return result  
 
 
 def _run_child(conn, arg):
-    """Executed in a fresh subprocess."""
     try:
         res = get_metrics_from_single_text(*arg)
-        conn.send(res)          # may be None or a string
+
+        t0 = time.perf_counter()
+        conn.send(res)
+        t_send = time.perf_counter() - t0
+        #print(f"took {t_send} to send the result to parent")
     finally:
         conn.close()
+        os._exit(0)
 
 
 def get_metrics_from_texts(texts, meshes, max_workers= None, normalize="fixed", var_name="r"):

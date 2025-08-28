@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
+import multiprocessing as mp
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,8 @@ from accelerate.utils import broadcast, gather_object
 from datasets import Dataset
 from peft import PeftModel
 from torch.utils.data import DataLoader
+from torch.distributed.elastic.multiprocessing.errors import record
+
 from transformers import (
     AutoProcessor,
     DataCollatorWithPadding,
@@ -40,7 +43,7 @@ from trl.trainer.utils import (
     print_rich_table,
 )
 
-processor = AutoProcessor.from_pretrained('/workspace-SR008.nfs2/users/barannikov/cadrille/models/cadrille', padding='longest', use_fast=False)    
+processor = AutoProcessor.from_pretrained('/workspace-SR008.nfs2/users/barannikov/cadrille/models/cadrille', padding='longest', use_fast=True)    
 processor.tokenizer.padding_side = "left"
 
 processor.image_processor.size.update({
@@ -157,7 +160,8 @@ def create_optimizer_and_scheduler(self, num_training_steps: int):
     )
     return optimizer, scheduler
 
-
+def identity_collate(batch):
+    return batch
 
 
 @dataclass
@@ -293,13 +297,16 @@ class GRPOVLLMTrainer(RLOOTrainer):
         #########
         ### setup dataloader
         #########
+        #DL_CTX = mp.get_context("spawn")
         self.dataloader = DataLoader(
             self.train_dataset,
             batch_size=self.local_dataloader_batch_size,
-            num_workers = 0,
-            shuffle=True,
+            num_workers = 2,
             drop_last=True,
-            collate_fn=lambda b: b,
+            collate_fn=identity_collate,
+            multiprocessing_context="spawn",
+            persistent_workers=True,
+            #pin_memory=True
         )
         # sync random states for DataLoader(shuffle=True) before `accelerator.prepare`
         # see https://gist.github.com/vwxyzjn/2581bff1e48e185e0b85b6dfe1def79c
@@ -309,7 +316,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
         self.model, self.optimizer, self.dataloader = accelerator.prepare(self.model, self.optimizer, self.dataloader, )
         torch.manual_seed(self.local_seed)
 
-
+    @record
     def train(self):
         args = self.args
         accelerator = self.accelerator
@@ -323,6 +330,9 @@ class GRPOVLLMTrainer(RLOOTrainer):
         reward_fn = get_reward_function(args.failure_reward,  iou_coef=args.iou_coef, cd_coef=args.cd_coef, auc_coef=args.auc_coef)
 
         #reward_fn = dumy_reward_fn
+
+        from utils_async_rewards import init_pool  
+        init_pool(8)  # NonDaemonPool uses the forkserver ctx
 
         def repeat_generator():
             while True:
@@ -371,13 +381,14 @@ class GRPOVLLMTrainer(RLOOTrainer):
                 vllm_dtype = torch.float32
 
             vllm_device = args.vllm_device or f"cuda:{accelerator.num_processes}"
+            print(f"vllm_device : {vllm_device}")
             response_ids_Q = queue.Queue(maxsize=1)
             param_prompt_Q = queue.Queue(maxsize=1)
 
             # wait for vllm engine to have started
             ready = threading.Event()
-            bad_words_ids = [[i] for i in range(len(tokenizer), model.module.get_input_embeddings().weight.size(0))]
-            bad_words_ids.append([model.module.config.video_token_id])
+            #bad_words_ids = [[i] for i in range(len(tokenizer), model.module.get_input_embeddings().weight.size(0))]
+            bad_words_ids = [[model.module.config.video_token_id]]
             ###### ################ ################
 
             print("Image processor : ", processor.image_processor)
@@ -463,6 +474,8 @@ class GRPOVLLMTrainer(RLOOTrainer):
                     accelerator.local_process_index * trainer_inputs["input_ids"].shape[0] :
                     (accelerator.local_process_index + 1) * trainer_inputs["input_ids"].shape[0]
                 ]
+                #del vllm_responses
+
 
                 # ===== GRPO rollouts =====
                 prompt_ids = trainer_inputs["input_ids"]
@@ -512,7 +525,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
 
 
 
-            del out, logits
+            #del out, logits
             # ===== GRPO updates (with Accelerate accumulation) =====
             idx = torch.arange(sel_inputs["input_ids"].size(0), device=device)
             mini_batches = torch.split(idx, args.per_device_train_batch_size * args.top_samples)
@@ -553,7 +566,7 @@ class GRPOVLLMTrainer(RLOOTrainer):
 
                         accelerator.backward(loss)
                     
-                    del logits, token_log_probs, ratio, surr1, surr2, loss
+                    #del logits, token_log_probs, ratio, surr1, surr2, loss
 
                 norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.1)
                 optimizer.step()
@@ -621,7 +634,7 @@ def vllm_generate(
     import sys
     sys.path.append("/workspace-SR008.nfs2/users/barannikov/async_rlhf")  # parent of cadrille_plugin
     import cadrille_plugin
-
+    os.environ["CUDA_VISIBLE_DEVICES"] = "6"
     patch_uniproc_executor_for_device()
 
     generation_config = SamplingParams(
@@ -644,6 +657,9 @@ def vllm_generate(
         dtype=vllm_dtype,
         gpu_memory_utilization=vllm_gpu_memory_utilization,
         limit_mm_per_prompt={'video': 1, 'image': 0},
+        enforce_eager=True,
+        #enable_prefix_caching=False,
+        #disable_mm_preprocessor_cache=True,
     )
     print(f"🔥🔥🔥 vllm loaded in {vllm_dtype}")
     ready.set()
@@ -672,3 +688,4 @@ def vllm_generate(
         for output in outputs:
             response_token_ids.append(output.outputs[0].token_ids)
         response_ids_Q.put(response_token_ids)
+        gc.collect()

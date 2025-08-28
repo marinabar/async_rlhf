@@ -1,4 +1,5 @@
 from typing import List, Optional
+import os
 
 import torch
 import vllm
@@ -110,9 +111,11 @@ def init_world_group(ranks: List[int], local_rank: int, backend: str) -> GroupCo
 def _init_executor(self) -> None:
     """Initialize the worker and load the model."""
     assert self.parallel_config.world_size == 1, "UniProcExecutor only supports single GPU."
-
     # choose your GPU
     gpu_index = self.device_config.device.index
+    print(f"gpu index {gpu_index} ")
+    
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
 
     self.vllm_config.device_config.device = torch.device(f"cuda:{gpu_index}")
 
