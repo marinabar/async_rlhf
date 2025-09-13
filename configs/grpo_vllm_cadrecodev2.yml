@@ -12,7 +12,7 @@ batch_updates: 3
 vllm_gpu_memory_utilization: 0.9
 
 # ---- rollout/generation ----
-response_length: 1000
+response_length: 1200
 temperature: 1.0
 vllm: true
 bf16: true
@@ -28,7 +28,7 @@ logging_steps: 100
 num_train_epochs: 20
 
 # ---- model paths ----
-sft_model_path: /workspace-SR008.nfs2/users/zhemchuzhnikov/iterative_generation/train/work_dirs/qwen2vl_image2code_stls_v2_mix/checkpoint-49600
+sft_model_path: /workspace-SR008.nfs2/users/zhemchuzhnikov/iterative_generation/train/work_dirs/qwen2vl_image2code_stls_v2_aug_updated/checkpoint-31063
 
 
 # ---- saves/eval ----

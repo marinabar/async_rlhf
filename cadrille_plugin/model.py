@@ -42,10 +42,6 @@ class CadrilleForCausalLM(Qwen2VLForConditionalGeneration):
     def lm_head(self):
         return self.language_model.lm_head"""
 
-    def _forward_hf(self, **hf_kwargs):
-        debug_states(**hf_kwargs)
-        return self.model(**hf_kwargs)
-
 
     def forward(self,
             input_ids: torch.Tensor,

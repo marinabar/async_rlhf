@@ -8,12 +8,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-
 os.environ["PYGLET_HEADLESS"] = "True"
 
 import trimesh
 from PIL import Image, ImageOps
-import skimage
+from skimage.transform import resize
+import sys
+sys.path.append("/home/jovyan/users/zhemchuzhnikov/miniconda3/envs/zhemchuzhnikov/lib/python3.10/site-packages")
 import open3d
 from pytorch3d.ops import sample_farthest_points
 
@@ -79,7 +80,7 @@ def render_mesh(mesh, camera_distance=-1.8, front=[1, 1, 1],
 
     image = np.asarray(image)
     image = (image * 255).astype(np.uint8)
-    image = skimage.transform.resize(
+    image = resize(
         image,
         output_shape=(img_size, img_size),
         order=2,
